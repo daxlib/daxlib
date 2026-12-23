@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/daxlib/daxlib/refs/heads/main/schemas/manifest/1.0.0/manifest.1.0.0.schema.json",
+  "id": "JPZ.Color",
+  "version": "1.0.0",
+  "authors": "jiaopengzi",
+  "description": "用于 Power BI 报表配色和条件格式的 DAX 颜色函数库。",
+  "tags": "颜色,配色,条件格式,Color,Conditional Formatting",
+  "projectUrl": "https://github.com/jiaopengzi/dax-udf",
+  "repositoryUrl": "https://github.com/jiaopengzi/dax-udf",
+  "icon": "/icon.png",
+  "readme": "/README.md"
+}
