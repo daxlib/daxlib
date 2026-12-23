@@ -1,0 +1,29 @@
+/// 从 DAX 公式文本中提取简单的双引号文本常量，例如将 "#188818" 转为 #188818。
+/// @param {STRING} expressionText - 公式源码，可传入 INFO.VIEW.MEASURES() 的 [Expression]。
+/// @returns 去除外层双引号后的文本。空白、缺少外层引号或含内部引号时返回 BLANK()。
+function 'JPZ.Str.Unquote' =
+		( expressionText : STRING ) =>
+		// 清除公式排版中的回车、换行和制表符，再检查首尾引号。
+		VAR CleanText =
+		    SUBSTITUTE (
+		        SUBSTITUTE ( expressionText, UNICHAR ( 13 ), "" ),
+		        UNICHAR ( 10 ),
+		        ""
+		    )
+		VAR Literal =
+		    TRIM ( SUBSTITUTE ( CleanText, UNICHAR ( 9 ), "" ) )
+		VAR InnerText =
+		    IF (
+		        LEN ( Literal ) > 2 && LEFT ( Literal, 1 ) = """" && RIGHT ( Literal, 1 ) = """",
+		        MID ( Literal, 2, LEN ( Literal ) - 2 )
+		    )
+		// 排除空文本及带内部引号的表达式，避免将拼接公式误作常量。
+		RETURN
+		    IF (
+		        TRIM ( InnerText ) <> "" && NOT CONTAINSSTRING ( InnerText, """" ),
+		        InnerText
+		    )
+
+	annotation DAXLIB_PackageId = JPZ.Str
+
+	annotation DAXLIB_PackageVersion = 1.0.0
