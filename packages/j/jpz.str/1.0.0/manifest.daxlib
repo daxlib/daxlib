@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/daxlib/daxlib/refs/heads/main/schemas/manifest/1.0.0/manifest.1.0.0.schema.json",
+  "id": "JPZ.Str",
+  "version": "1.0.0",
+  "authors": "jiaopengzi",
+  "description": "用于 Power BI 语义模型的 DAX 字符串处理函数库。",
+  "tags": "字符串,文本,String,Text",
+  "projectUrl": "https://github.com/jiaopengzi/dax-udf",
+  "repositoryUrl": "https://github.com/jiaopengzi/dax-udf",
+  "icon": "/icon.png",
+  "readme": "/README.md"
+}
