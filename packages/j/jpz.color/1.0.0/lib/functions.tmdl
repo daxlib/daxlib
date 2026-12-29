@@ -1,0 +1,66 @@
+/// 根据两条阈值返回 currentValue 情绪色。默认越高越好，反向时越低越好。
+/// 三个数值使用相同单位。百分比示例中 0.25 表示 25%。
+/// 每档独立取色，依次尝试非空传入值、中文主题色、英文主题色、默认色。
+/// 自动取色仅支持可读取的文本常量定义。动态颜色请直接作为对应参数传入。
+/// 示例：JPZ.Color.Sentiment ( [毛利率.%], 0.25, 0.22, , "#FFA500" ) 仅覆盖一般档。
+/// 反向示例：JPZ.Color.Sentiment ( [退货率], 0.02, 0.05, , , , TRUE () )，不超过 2% 为较好，超过 5% 为较差。
+/// @param {NUMERIC} currentValue - 指标当前值，零值正常判档。
+/// @param {NUMERIC} goodThreshold - 较好阈值。正向为下限，反向为上限，均包含等号。
+/// @param {NUMERIC} neutralThreshold - 一般阈值。正向应低于较好阈值，反向应高于较好阈值，等于此值时为一般。
+/// @param {STRING} [goodColor] - 可选的较好颜色，默认为 BLANK()。
+/// @param {STRING} [neutralColor] - 可选的一般颜色，默认为 BLANK()。
+/// @param {STRING} [badColor] - 可选的较差颜色，默认为 BLANK()。
+/// @param {BOOLEAN} [reverse] - 默认为 FALSE()。传入 TRUE() 时按越低越好判档，颜色参数顺序不变。
+/// @returns 当前档位的颜色字符串。currentValue 为空时返回空字符串。
+function 'JPZ.Color.Sentiment' =
+		( currentValue : NUMERIC, goodThreshold : NUMERIC, neutralThreshold : NUMERIC, goodColor : STRING = BLANK (), neutralColor : STRING = BLANK (), badColor : STRING = BLANK (), reverse : BOOLEAN = FALSE () ) =>
+		// 先判断较好，再判断一般。反向只改变比较方向，仍按较好、一般、较差取色。
+		VAR Band =
+		    IF (
+		        reverse,
+		        SWITCH (
+		            TRUE (),
+		            currentValue <= goodThreshold, 1,
+		            currentValue <= neutralThreshold, 2,
+		            3
+		        ),
+		        SWITCH (
+		            TRUE (),
+		            currentValue >= goodThreshold, 1,
+		            currentValue >= neutralThreshold, 2,
+		            3
+		        )
+		    )
+		VAR CustomColor =
+		    SWITCH ( Band, 1, goodColor, 2, neutralColor, badColor )
+		VAR ThemeNameCN =
+		    SWITCH ( Band, 1, "颜色.较好", 2, "颜色.一般", "颜色.较差" )
+		VAR ThemeNameEN =
+		    SWITCH ( Band, 1, "Color.Good", 2, "Color.Neutral", "Color.Bad" )
+		VAR DefaultColor =
+		    SWITCH ( Band, 1, "#188818", 2, "#DD8800", "#BB1818" )
+		// 直接引用不存在的度量值会在解析阶段报错。按名称筛选元数据可兼容缺少任一语言的模型。
+		// [Expression] 是公式源码，例如 "#188818"（包含双引号），无法在这里动态求值。
+		VAR ThemeColors =
+		    ADDCOLUMNS (
+		        FILTER ( INFO.VIEW.MEASURES (), [Name] IN { ThemeNameCN, ThemeNameEN } ),
+		        "@Color", JPZ.Str.Unquote ( [Expression] )
+		    )
+		// 中文定义缺失或无效时仍可使用同档英文定义，其余档位不受影响。
+		VAR ThemeColor =
+		    COALESCE (
+		        MAXX ( FILTER ( ThemeColors, [Name] = ThemeNameCN ), [@Color] ),
+		        MAXX ( FILTER ( ThemeColors, [Name] = ThemeNameEN ), [@Color] ),
+		        DefaultColor
+		    )
+		RETURN
+		    SWITCH (
+		        TRUE (),
+		        ISBLANK ( currentValue ), "",
+		        TRIM ( CustomColor ) <> "", CustomColor,
+		        ThemeColor
+		    )
+
+	annotation DAXLIB_PackageId = JPZ.Color
+
+	annotation DAXLIB_PackageVersion = 1.0.0
