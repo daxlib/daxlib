@@ -1,0 +1,4504 @@
+/// Creates a bar chart (SVG image) that compares absolute values: actual and forecast against a base value (previous year or budget)
+/// Main, secondary and base values must be nonnegative; each of them may be BLANK(). All rows share one scale: the longest bar across ALLSELECTED of the dimension.
+/// The data label stands to the right of the bar, so the longest bars leave little room for it: keep labels short or give the image column some spare width.
+/// @param {anyref} dimensionColumn
+/// usage example: 'Payment Mode'[Payment Mode] (dimension in the rows)
+/// @param {scalar} mainValueExpr
+/// usage example: [AC] (main value: actuals, solid bar)
+/// @param {scalar} secondValueExpr
+/// usage example: [FC] or BLANK() (secondary value: forecast, hatched bar stacked on the main bar; BLANK() if not used)
+/// @param {scalar} baseValueExpr
+/// usage example: [PY] or [BU] (base value for comparison: previous year or budget)
+/// @param {string} baseType
+/// usage example: "grey" (for [PY]) or "outlined" (for [BU]) (styling of the base bar; the tooltip names the base PY or BU accordingly)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( [AC] + [FC], "#,0" ) (formatted data label; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {int64} imageWidth
+/// usage example: 175 (image width in px, same as on the Format pane)
+/// @param {int64} imageHeight
+/// usage example: 35 (image height in px, same as on the Format pane)
+/// @param {boolean} syncWithAbsVariance
+/// usage example: TRUE() (TRUE() shares the scale with a BarChart.AbsoluteVariance chart that is twice as wide as this one and uses the same dimension, expressions and selection; FALSE() gives the longest bar 85% of the width)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.BarChart.AbsoluteValues' =
+		(
+		    // dimension in the rows: 'Payment Mode'[Payment Mode]
+		    dimensionColumn: ANYREF EXPR,
+		    // main value (actuals): [AC]
+		    mainValueExpr: SCALAR EXPR,
+		    // secondary value (forecast), can be BLANK() if not used: [FC] or BLANK()
+		    secondValueExpr: SCALAR EXPR,
+		    // base value (previous year, budget) for comparison: [PY] or [BU]
+		    baseValueExpr: SCALAR EXPR,
+		    // base bar styling: "grey" (for [PY]) or "outlined" (for [BU])
+		    baseType: STRING VAL,
+		    // formatted data label: FORMAT ( [AC] + [FC], "#,0" )
+		    dataLabel: STRING VAL,
+		    // image width, same as on the Format pane: 175
+		    imageWidth: INT64 VAL,
+		    // image height, same as on the Format pane: 35
+		    imageHeight: INT64 VAL,
+		    // TRUE(): share the scale with an AbsoluteVariance chart twice as wide as this one
+		    // (same dimension, expressions and selection): TRUE()
+		    syncWithAbsVariance: BOOLEAN VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function generates:
+		// - Y-axis line (vertical black line at the left edge)
+		// - base bar: grey (previous year) or outlined (budget)
+		// - stacked bars: main value (AC, actuals) solid black, secondary value (FC, forecast) hatched
+		// - data label to the right of the bar
+		// - tooltip title and sort key (not visible in the picture)
+		// - total row (dimensionColumn is not in scope): only a bold label and the title, no bars and no sort key
+		//=================================================================================================
+		// CONFIGURATION and CALCULATIONS
+		//=================================================================================================
+		// When = 1, draws a rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// Axis line color
+		VAR _ColorAxis = "#000000"
+
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+
+		// Outline color for main bar
+		VAR _ColorOutline = "#FFFFFF"
+
+		// Outline color for base bar
+		VAR _ColorOutlineBase = "#c0c0c0"
+
+		// Outline width applied to bar borders
+		VAR _OutlineWidth = 0.5
+
+		// Font size in px (also determines size and positioning of other chart elements)
+		VAR _Em = imageHeight * 0.6
+
+		// Horizontal offset between the bar end and the data label
+		VAR _LabelOffset = _Em * 0.15
+
+		// Scaled width for Y-axis line stroke
+		VAR _AxisLineWidth = _Em * 0.1
+
+		// Vertical placement of the main bar
+		VAR _MainBarYPosition = ( imageHeight - _Em ) / 2
+
+		// Values of the current row. Each measure is evaluated once here and reused below
+		VAR _ValueMain = mainValueExpr
+		VAR _ValueSecond = secondValueExpr
+		VAR _ValueBase = baseValueExpr
+
+		// Combined value (actuals + forecast); BLANK() is treated as 0
+		VAR _ValueCombined =
+		    COALESCE ( _ValueMain, 0 ) + COALESCE ( _ValueSecond, 0 )
+
+		// Is it a total row?
+		VAR _IsTotalRow = NOT ( ISINSCOPE ( dimensionColumn ) )
+
+		// Total rows are emphasized with bold text
+		VAR _FontWeight = IF ( _IsTotalRow, "bold", "normal" )
+
+		// Shared domain: longest combined or base bar across ALLSELECTED
+		VAR _ValueMax =
+		    MAXX (
+		        ALLSELECTED ( dimensionColumn ),
+		        MAX (
+		            CALCULATE ( mainValueExpr + secondValueExpr ),
+		            CALCULATE ( baseValueExpr )
+		        )
+		    )
+
+		// Enables sorting in Power BI by embedding a sortable rank inside the SVG code
+		VAR _Rank =
+		    1000000000000
+		        + ROUND (
+		            _ValueMain + _ValueSecond,
+		            0
+		        )
+
+		// Base bar fill: grey for [PY], white for [BU]
+		VAR _ColorBase =
+		    SWITCH (
+		        baseType,
+		        "grey", _ColorGrey,
+		        "outlined", "#FFFFFF"
+		    )
+
+		// Base bar outline
+		VAR _ColorBaseOutline =
+		    SWITCH (
+		        baseType,
+		        "grey", _ColorOutlineBase,
+		        "outlined", _ColorBlack
+		    )
+
+		// The paired variance matrix column is twice as wide.
+		// Reserve about 75% for the bar, rounded down to a multiple of two to preserve rendered-length equality.
+		VAR _MaxRectWidth =
+		    IF (
+		        syncWithAbsVariance,
+		        INT ( imageWidth * 0.75 / 2 ) * 2,
+		        imageWidth * 0.85
+		    )
+
+		// Scaling factor: pixels per data unit, using max from ALLSELECTED scope
+		VAR _Scale = DIVIDE ( _MaxRectWidth, _ValueMax, 0 )
+
+		// Width of the main bar (Actuals)
+		VAR _WidthMain =
+		    ROUND ( COALESCE ( _ValueMain, 0 ) * _Scale, 0 )
+
+		// Round the combined endpoint so stacked widths match the variance calculation.
+		VAR _WidthSecond =
+		    ROUND ( _ValueCombined * _Scale, 0 ) - _WidthMain
+
+		// Width of the base comparison bar (Previous Year or Budget)
+		VAR _WidthBase =
+		    ROUND ( COALESCE ( _ValueBase, 0 ) * _Scale, 0 )
+
+		//=================================================================================================
+		// SVG GENERATION: Build all SVG components
+		//=================================================================================================
+		// MIME type prefix for inline SVG data URI
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+
+		// SVG root element with width and height attributes
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='"
+		        & imageWidth
+		        & "' height='"
+		        & imageHeight
+		        & "'"
+		        & " >"
+
+		// SVG closing tag
+		VAR _SVG_Close = "</svg>"
+
+		// Tooltip text, shown when the picture is opened on its own. The base scenario is named by baseType:
+		// PY for "grey", BU for "outlined"
+		VAR _SVG_Title =
+		    "<title>AC: " & FORMAT ( _ValueCombined, "#,0" )
+		        & " | " & IF ( baseType = "outlined", "BU", "PY" ) & ": " & FORMAT ( _ValueBase, "#,0" ) & "</title>"
+
+		// CSS style for text elements
+		VAR _SVG_Style =
+		    ( "<style>
+		        text{
+		        font-family: 'Segoe UI', sans-serif;
+		        font-size: "
+		        & _Em
+		        & "px;
+		        font-weight: "
+		        & _FontWeight
+		        & ";
+		        dominant-baseline: central;
+		        </style>" )
+
+		// Hatched pattern definition for secondary bar (forecast, optional)
+		VAR SVG_HatchedPattern =
+		    ( "/*hatched pattern*/
+		        <defs>
+		            <pattern id='diagonal-stripe' patternUnits='userSpaceOnUse' width='8' height='8'>
+		                <!-- white background -->
+		                <rect x='0' y='0' width='8' height='8' fill='#FFFFFF' stroke-width='0' />
+		                <!-- black diagonal stripes -->
+		                <path d='
+		                    M-2,2 l4,-4
+		                    M0,8 l8,-8
+		                    M6,10 l4,-4'
+		                    style='stroke:black; stroke-width:2' />
+		            </pattern>
+		        </defs>" )
+
+		// Comment-based sort key injected into SVG for sorting by a column with embedded SVG
+		VAR _SVG_SortBy = "/*SortBy:" & _Rank & "*/"
+
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='"
+		            & imageWidth
+		            & "' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />
+		                            <rect id='rect-debug-box' x='0%' y='0%' width='"
+		            & imageWidth / 2
+		            & "' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+
+		// Y-axis vertical line at left edge
+		VAR _SVG_LineAxisY =
+		    "<line id='line-axis-y' x1='0px' x2='0px' y1='0%' y2='100%' stroke='"
+		        & _ColorAxis
+		        & "' stroke-width='"
+		        & _AxisLineWidth
+		        & "'></line>"
+
+		// PY/BU reference bar (grey or outlined)
+		VAR _SVG_BarBase =
+		    "<rect id='rect-base-value' x='0px' width='" & _WidthBase
+		        & "' y='"
+		        & _OutlineWidth
+		        & "' height='"
+		        & _Em
+		        & "' fill='"
+		        & _ColorBase
+		        & "' stroke='"
+		        & _ColorBaseOutline
+		        & "' stroke-width='"
+		        & _OutlineWidth
+		        & "'></rect>"
+
+		// AC (Actuals) bar - solid black
+		VAR _SVG_BarMain =
+		    "<rect id='rect-main-value' x='0px' width='" & _WidthMain
+		        & "' y='"
+		        & _MainBarYPosition
+		        & "' height='"
+		        & _Em
+		        & "' fill='"
+		        & _ColorBlack
+		        & "' stroke='"
+		        & _ColorOutline
+		        & "' stroke-width='"
+		        & _OutlineWidth
+		        & "'></rect>"
+
+		// FC (Forecast) bar - hatched pattern
+		VAR _SVG_BarSecond =
+		    "<rect id='rect-second-value' x='" & _WidthMain
+		        & "px' width='"
+		        & _WidthSecond
+		        & "' y='"
+		        & _MainBarYPosition + _OutlineWidth
+		        & "' height='"
+		        & _Em - _OutlineWidth * 2
+		        & "' fill='url(#diagonal-stripe)' stroke='"
+		        & _ColorBlack
+		        & "' stroke-width='"
+		        & _OutlineWidth
+		        & "'></rect>"
+
+		// Data label positioned to the right of bars
+		VAR _SVG_TextACFCLabel =
+		    "<text x='" & ( _WidthMain + _WidthSecond ) & "' dx='"
+		        & _LabelOffset
+		        & "' y='"
+		        & ( imageHeight / 2 - _Em * 0.05 )
+		        & "'>"
+		        & dataLabel
+		        & "</text>"
+
+		// Label for total rows
+		VAR _SVG_TextACFCLabelTotal =
+		    "<text x='0' dx='0' y='50%'>" & dataLabel & "</text>"
+
+		// SVG markup for total rows (label only, no chart)
+		VAR _SVG_Total =
+		    _SVG_Header & _SVG_Open & _SVG_Title & _SVG_DebugBox & _SVG_Style
+		        & _SVG_TextACFCLabelTotal
+		        & _SVG_Close
+
+		// SVG markup for detail rows (with all chart elements). The sort key comes right after the opening tag,
+		// in front of the tooltip: sorting a column by its pictures compares their text from the left
+		VAR _SVG_Row =
+		    _SVG_Header & _SVG_Open & _SVG_SortBy & _SVG_Title & _SVG_Style
+		        & _SVG_DebugBox
+		        & SVG_HatchedPattern
+		        & _SVG_BarBase
+		        & _SVG_BarMain
+		        & _SVG_BarSecond
+		        & _SVG_LineAxisY
+		        & _SVG_TextACFCLabel
+		        & _SVG_Close
+		VAR _Result = IF ( _IsTotalRow, _SVG_Total, _SVG_Row )
+		RETURN
+		    _Result
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a diverging bar chart (SVG image) that shows the absolute variance between two values (e.g., actual vs previous year)
+/// Variance = main + secondary - base; either sign is supported. The input values themselves must be nonnegative.
+/// By default the chart shares its scale with BarChart.AbsoluteValues when that chart uses syncWithAbsVariance = TRUE(), half this imageWidth, and the same dimension, expressions and selection. The optional scaleValueExpr sets another scale.
+/// 37.5% of imageWidth is reserved per direction. Labels have the same fixed font size as in BarChart.AbsoluteValues at the same imageHeight; a label that would reach the image edge moves inside the bar as white text.
+/// @param {anyref} dimensionColumn
+/// usage example: 'Payment Mode'[Payment Mode] (dimension in the rows)
+/// @param {scalar} mainValueExpr
+/// usage example: [AC] (main value: actuals)
+/// @param {scalar} secondValueExpr
+/// usage example: [FC] or BLANK() (secondary value: forecast; the variance bar is hatched when it is not BLANK())
+/// @param {scalar} baseValueExpr
+/// usage example: [PY] or [BU] (base value for comparison: previous year or budget)
+/// @param {string} baseType
+/// usage example: "grey" (single thick grey line, for [PY]) or "outlined" (two thin black lines, for [BU]) (styling of the axis line; the tooltip names the base PY or BU accordingly)
+/// @param {boolean} isTotalRow
+/// usage example: NOT ( ISINSCOPE ( 'Payment Mode'[Payment Mode] ) ) (TRUE() for the total row, which gets a bold label)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( [AC] + [FC] - [PY], "+#,0;-#,0;=" ) (formatted data label; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {int64} imageWidth
+/// usage example: 350 (image width in px; twice the width of the paired BarChart.AbsoluteValues image, e.g. 350 and 175)
+/// @param {int64} imageHeight
+/// usage example: 35 (image height in px, same as on the Format pane)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @param {scalar} scaleValueExpr
+/// usage example: [AC] (optional: measure that sets the scale; a variance as large as its highest value over the visible rows gets a bar of 37.5% of imageWidth. A larger variance gets a longer bar and leaves the picture above about 1.3 times that value; omitted, BLANK() or not above 0 = the scale shared with BarChart.AbsoluteValues)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.BarChart.AbsoluteVariance' =
+		(
+		    // dimension in the rows: 'Payment Mode'[Payment Mode]
+		    dimensionColumn: ANYREF EXPR,
+		    // main value (actuals): [AC]
+		    mainValueExpr: SCALAR EXPR,
+		    // secondary value (forecast), can be BLANK() if not used: [FC] or BLANK()
+		    secondValueExpr: SCALAR EXPR,
+		    // base value (previous year, budget) for comparison: [PY] or [BU]
+		    baseValueExpr: SCALAR EXPR,
+		    // axis Y line styling: "grey" (single thick grey line) or "outlined" (two thin black lines)
+		    baseType: STRING VAL,
+		    // is it a total row (bold label): NOT ( ISINSCOPE ( 'Payment Mode'[Payment Mode] ) )
+		    isTotalRow: BOOLEAN VAL,
+		    // formatted data label: FORMAT ( [AC] + [FC] - [PY], "+#,0;-#,0;=" )
+		    dataLabel: STRING VAL,
+		    // positive image width; twice the paired AbsoluteValues imageWidth (e.g., 350 vs 175)
+		    imageWidth: INT64 VAL,
+		    // image height, same as on the Format pane: 35
+		    imageHeight: INT64 VAL,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL,
+		    // optional, measure that sets the scale: a variance as large as its highest value fills 37.5% of the width;
+		    // omitted, BLANK() or not above 0 = the scale shared with AbsoluteValues: [AC]
+		    scaleValueExpr: SCALAR EXPR = BLANK ()
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function generates:
+		// - zero baseline: thick grey line (baseType = "grey") or two thin black lines (baseType = "outlined")
+		// - diverging bar: green (favorable) or red (unfavorable) variance; solid, or hatched with a
+		//   colored outline when secondValueExpr is not blank
+		// - data label: black outside the bar, or white inside the bar when it would reach the image edge
+		// - tooltip title and sort key (not visible in the picture)
+		// - total row (isTotalRow = TRUE()): only a bold label and the title, no bar, no baseline and no sort key
+		//=================================================================================================
+		// CONFIGURATION and CALCULATIONS
+		//=================================================================================================
+		// When = 1, draws a rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+
+		// Unfavorable business impact
+		VAR _ColorRed = "#E24B20"
+
+		// Favorable business impact
+		VAR _ColorGreen = "#08787D"
+
+		// Outline width applied to bar borders
+		VAR _OutlineWidth = 0.5
+
+		// Values of the current row; each measure is evaluated once. BLANK() is treated as 0
+		VAR _ValueSecond = secondValueExpr
+		VAR _ValueBase = COALESCE ( baseValueExpr, 0 )
+
+		// Combined value (actuals + forecast)
+		VAR _ValueCombined =
+		    COALESCE ( mainValueExpr, 0 ) + COALESCE ( _ValueSecond, 0 )
+
+		// Variance between combined value and base ([AC] + [FC] - [PY])
+		VAR _Variance = _ValueCombined - _ValueBase
+
+		// Whether the bar should be hatched (secondary value is not blank)
+		VAR _IsHatched = NOT ( ISBLANK ( _ValueSecond ) )
+
+		// Fixed font size and layout unit, matching AbsoluteValues at the same imageHeight.
+		VAR _Em = imageHeight * 0.6
+
+		// Vertical placement of the variance bar
+		VAR _MainBarYPosition = ( imageHeight - _Em ) / 2
+
+		// Horizontal offset between the bar end and the data label
+		VAR _LabelOffset = MIN ( _Em * 0.15, imageWidth * 0.025 )
+
+		// Smallest distance a label keeps from the image edge
+		VAR _LabelEdgePad = MIN ( 1, imageWidth * 0.01 )
+
+		// Is it a total row?
+		VAR _IsTotalRow = isTotalRow
+
+		// Total rows are emphasized with bold text
+		VAR _FontWeight = IF ( _IsTotalRow, "bold", "normal" )
+
+		// Values of all visible items, read from the model once and used for the sort key and the scale
+		VAR _Items =
+		    ADDCOLUMNS (
+		        ALLSELECTED ( dimensionColumn ),
+		        "@Combined", CALCULATE ( mainValueExpr + secondValueExpr ),
+		        "@Base", CALCULATE ( baseValueExpr ),
+		        "@Scale", CALCULATE ( scaleValueExpr )
+		    )
+
+		// Lowest variance of all visible items, used for the sort key only
+		VAR _ValueMin =
+		    MINX ( _Items, [@Combined] - [@Base] )
+
+		// Optional own scale: the highest value of scaleValueExpr; BLANK() when the parameter is not used
+		VAR _ScaleValueMax = MAXX ( _Items, [@Scale] )
+
+		// Value that corresponds to the reserved 37.5% of the width. Default: the same nonnegative domain as AbsoluteValues,
+		// independent of variance signs, so that both charts share one scale
+		VAR _ValueMax =
+		    IF (
+		        _ScaleValueMax > 0,
+		        _ScaleValueMax,
+		        MAXX ( _Items, MAX ( [@Combined], [@Base] ) )
+		    )
+
+		// Enables sorting in Power BI by embedding a sortable rank inside the SVG code
+		VAR _Rank =
+		    1000000000000 + ROUND ( _Variance + ABS ( _ValueMin ), 0 )
+
+		// Paired AbsoluteValues charts are half as wide.
+		// Reserve 37.5% per direction, rounded to an even pixel width, so rendered bars use the same pixel budget.
+		VAR _MaxRectWidth = INT ( imageWidth * 0.375 / 2 ) * 2
+
+		// Scaling factor: pixels per data unit, using max from ALLSELECTED scope
+		VAR _Scale = DIVIDE ( _MaxRectWidth, _ValueMax, 0 )
+
+		//=================================================================================================
+		// SCALING: Calculate bar dimensions and baseline position
+		//=================================================================================================
+		// X-position of the zero baseline in the diverging bar chart
+		VAR _AxisYPosition = imageWidth / 2
+
+		// Match the difference between the rendered AbsoluteValues endpoints exactly.
+		VAR _WidthValue =
+		    ABS (
+		        ROUND ( _ValueCombined * _Scale, 0 )
+		            - ROUND ( _ValueBase * _Scale, 0 )
+		    )
+
+		// Green for favorable, red for unfavorable (flipped by businessImpact)
+		VAR _IsFavorable = _Variance * businessImpact > 0
+		VAR _BarColor = IF ( _IsFavorable, _ColorGreen, _ColorRed )
+
+		// Bar fill: hatched pattern when secondary value present, solid otherwise
+		VAR _BarFill =
+		    IF (
+		        _IsHatched,
+		        IF (
+		            _IsFavorable,
+		            "url(#hatch-green)",
+		            "url(#hatch-red)"
+		        ),
+		        _BarColor
+		    )
+
+		// Bar stroke: solid color when hatched (visible outline), white when solid
+		VAR _BarStroke = IF ( _IsHatched, _BarColor, "white" )
+
+		// X-position of the bar start (left edge)
+		VAR _X =
+		    IF ( _Variance >= 0, _AxisYPosition, _AxisYPosition - _WidthValue )
+
+		// Estimated width of the label: 0.7 em per character (text cannot be measured in DAX)
+		VAR _LabelTextWidth = LEN ( dataLabel ) * _Em * 0.7
+
+		// Preferred position of the label: outside the bar, next to its end
+		VAR _PreferredXText =
+		    IF (
+		        _Variance >= 0,
+		        _AxisYPosition + _WidthValue + _LabelOffset,
+		        _X - _LabelOffset
+		    )
+
+		// TRUE when the label would reach the image edge there; it then moves inside the bar
+		VAR _LabelMovedInward =
+		    IF (
+		        _Variance >= 0,
+		        _PreferredXText + _LabelTextWidth > imageWidth - _LabelEdgePad,
+		        _PreferredXText - _LabelTextWidth < _LabelEdgePad
+		    )
+
+		// Text anchor: outside the bar the label grows away from the bar end, inside it grows back into the bar
+		VAR _Anchor =
+		    IF (
+		        _LabelMovedInward,
+		        IF ( _Variance >= 0, "end", "start" ),
+		        IF ( _Variance >= 0, "start", "end" )
+		    )
+
+		// Final X position of the label
+		VAR _XText =
+		    IF (
+		        _LabelMovedInward,
+		        IF (
+		            _Variance >= 0,
+		            _AxisYPosition + _WidthValue - _LabelOffset,
+		            _X + _LabelOffset
+		        ),
+		        _PreferredXText
+		    )
+
+		// Black label outside the bar, white label inside the bar
+		VAR _LabelColor = IF ( _LabelMovedInward, "#FFFFFF", "#000000" )
+
+		//=================================================================================================
+		// SVG GENERATION: Build all SVG components
+		//=================================================================================================
+		// MIME type prefix for inline SVG data URI
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+
+		// SVG root element with width and height attributes
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='"
+		        & imageWidth
+		        & "' height='"
+		        & imageHeight
+		        & "'"
+		        & " >"
+
+		// SVG closing tag
+		VAR _SVG_Close = "</svg>"
+
+		// Tooltip text, shown when the picture is opened on its own. The base scenario is named by baseType:
+		// PY for "grey", BU for "outlined"
+		VAR _SVG_Title = "<title>Δ" & IF ( baseType = "outlined", "BU", "PY" ) & ": " & dataLabel & "</title>"
+
+		// CSS style for text elements
+		VAR _SVG_Style =
+		    ( "<style>
+		                text {
+		                    font-family: 'Segoe UI', sans-serif;
+		                    font-size: "
+		        & _Em
+		        & "px;
+		                    font-weight: "
+		        & _FontWeight
+		        & ";
+		                    dominant-baseline: central;
+		                }
+		            </style>" )
+
+		// Hatched pattern definitions for green and red variance bars
+		VAR _SVG_HatchedPatterns =
+		    IF (
+		        _IsHatched,
+		        "/*hatched pattern*/
+		                        <defs>
+		                            <pattern id='hatch-green' patternUnits='userSpaceOnUse' width='8' height='8'>
+		                                <rect x='0' y='0' width='8' height='8' fill='#FFFFFF' stroke-width='0' />
+		                                <path d='M-2,2 l4,-4 M0,8 l8,-8 M6,10 l4,-4' style='stroke:"
+		            & _ColorGreen
+		            & "; stroke-width:2' />
+		                            </pattern>
+		                            <pattern id='hatch-red' patternUnits='userSpaceOnUse' width='8' height='8'>
+		                                <rect x='0' y='0' width='8' height='8' fill='#FFFFFF' stroke-width='0' />
+		                                <path d='M-2,2 l4,-4 M0,8 l8,-8 M6,10 l4,-4' style='stroke:"
+		            & _ColorRed
+		            & "; stroke-width:2' />
+		                            </pattern>
+		                        </defs>",
+		        ""
+		    )
+
+		// Comment-based sort key injected into SVG for sorting by a column with embedded SVG
+		VAR _SVG_SortBy = "/*SortBy:" & _Rank & "*/"
+
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />
+		                    <rect id='rect-debug-box' x='0%' y='0%' width='50%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+
+		// Axis Y line width (used for both grey and outlined variants)
+		VAR _AxisWidth = _Em * 0.3
+
+		// Zero baseline vertical line(s) at calculated position
+		VAR _SVG_AxisY =
+		    SWITCH (
+		        baseType,
+		        "outlined",
+		            "<line id='line-axis-y-left' x1='"
+		                & ( _AxisYPosition - _AxisWidth / 2 )
+		                & "' x2='"
+		                & ( _AxisYPosition - _AxisWidth / 2 )
+		                & "' y1='0%' y2='100%' stroke='#000000' stroke-width='"
+		                & _OutlineWidth
+		                & "'></line>"
+		                & "<line id='line-axis-y-right' x1='"
+		                & ( _AxisYPosition + _AxisWidth / 2 )
+		                & "' x2='"
+		                & ( _AxisYPosition + _AxisWidth / 2 )
+		                & "' y1='0%' y2='100%' stroke='#000000' stroke-width='"
+		                & _OutlineWidth
+		                & "'></line>",
+		        // default: grey
+		        "<line id='line-axis-y' x1='" & _AxisYPosition & "' x2='"
+		            & _AxisYPosition
+		            & "' y1='0%' y2='100%' stroke='"
+		            & _ColorGrey
+		            & "' stroke-width='"
+		            & _AxisWidth
+		            & "'></line>"
+		    )
+
+		// Variance bar: extends right for positive, left for negative variance
+		VAR _SVG_BarDeltaPY =
+		    "<rect id='rect-bar-delta-py' x='" & _X & "' width='"
+		        & _WidthValue
+		        & "' y='"
+		        & _MainBarYPosition
+		        & "' height='"
+		        & _Em
+		        & "' fill='"
+		        & _BarFill
+		        & "' stroke='"
+		        & _BarStroke
+		        & "' stroke-width='"
+		        & _OutlineWidth
+		        & "'></rect>"
+
+		// Data label positioned based on bar direction, with text-anchor for alignment
+		VAR _SVG_TextDeltaPYLabel =
+		    "<text id='text-delta-py-label' text-anchor='" & _Anchor
+		        & "' x='"
+		        & _XText
+		        & "' y='"
+		        & ( imageHeight / 2 - _Em * 0.05 )
+		        & "' fill='"
+		        & _LabelColor
+		        & "'>"
+		        & dataLabel
+		        & "</text>"
+
+		// Data label for total rows (centered at the baseline)
+		VAR _SVG_TextDeltaPYLabelTotal =
+		    "<text id='text-delta-py-total-label' text-anchor='middle' x='"
+		        & _AxisYPosition
+		        & "' dx='0' y='50%'>"
+		        & dataLabel
+		        & "</text>"
+
+		// SVG markup for total rows (label only, no chart)
+		VAR _SVG_Total =
+		    _SVG_Header & _SVG_Open & _SVG_Title & _SVG_DebugBox & _SVG_Style
+		        & _SVG_TextDeltaPYLabelTotal
+		        & _SVG_Close
+
+		// SVG markup for detail rows (with all chart elements). The sort key comes right after the opening tag,
+		// in front of the tooltip: sorting a column by its pictures compares their text from the left
+		VAR _SVG_Row =
+		    _SVG_Header & _SVG_Open & _SVG_SortBy & _SVG_Title & _SVG_Style
+		        & _SVG_DebugBox
+		        & _SVG_HatchedPatterns
+		        & _SVG_AxisY
+		        & _SVG_BarDeltaPY
+		        & _SVG_TextDeltaPYLabel
+		        & _SVG_Close
+		VAR _Result = IF ( _IsTotalRow, _SVG_Total, _SVG_Row )
+		RETURN
+		    _Result
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a pin chart (SVG image) that shows the relative (%) variance between two values
+/// Variance % = ( main + secondary - base ) / base. The pin is capped at ±100%; a larger variance gets an outlier triangle. A row with a positive value but without a base value (blank or 0) is labeled NEW. Sorting a table by this column sorts the rows by their relative variance, NEW rows above all others.
+/// @param {anyref} dimensionColumn
+/// usage example: 'Payment Mode'[Payment Mode] (dimension in the rows; not used by this function, kept so that the three bar charts take the same first arguments and existing calls stay valid)
+/// @param {scalar} mainValueExpr
+/// usage example: [AC] (main value: actuals)
+/// @param {scalar} secondValueExpr
+/// usage example: [FC] or BLANK() (secondary value: forecast; the pin head is hatched when it is not BLANK())
+/// @param {scalar} baseValueExpr
+/// usage example: [PY] or [BU] (base value for comparison: previous year or budget)
+/// @param {string} baseType
+/// usage example: "grey" (single thick grey line, for [PY]) or "outlined" (two thin black lines, for [BU]) (styling of the axis line; the tooltip names the base PY or BU accordingly)
+/// @param {boolean} isTotalRow
+/// usage example: NOT ( ISINSCOPE ( 'Payment Mode'[Payment Mode] ) ) (TRUE() for the total row, which shows a bold label and no pin)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( DIVIDE ( [AC] + [FC] - [PY], [PY] ) * 100, "+#,0;-#,0;=" ) (formatted data label; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {int64} imageWidth
+/// usage example: 350 (image width in px, same as on the Format pane)
+/// @param {int64} imageHeight
+/// usage example: 35 (image height in px, same as on the Format pane)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.BarChart.RelativeVariance' =
+		(
+		    // dimension in the rows; not used by this function, kept so that the three bar charts
+		    // take the same first arguments: 'Payment Mode'[Payment Mode]
+		    dimensionColumn: ANYREF EXPR,
+		    // main value (actuals): [AC]
+		    mainValueExpr: SCALAR EXPR,
+		    // secondary value (forecast), can be BLANK() if not used: [FC] or BLANK()
+		    secondValueExpr: SCALAR EXPR,
+		    // base value (previous year, budget) for comparison: [PY] or [BU]
+		    baseValueExpr: SCALAR EXPR,
+		    // axis Y line styling: "grey" (single thick grey line) or "outlined" (two thin black lines)
+		    baseType: STRING VAL,
+		    // is it a Total row: NOT ( ISINSCOPE ( 'Payment Mode'[Payment Mode] ) )
+		    isTotalRow: BOOLEAN VAL,
+		    // formatted data label: FORMAT ( DIVIDE ( [AC] + [FC] - [PY], [PY] ) * 100, "+#,0;-#,0;=" )
+		    dataLabel: STRING VAL,
+		    // image width, same as on the Format pane: 350
+		    imageWidth: INT64 VAL,
+		    // image height, same as on the Format pane: 35
+		    imageHeight: INT64 VAL,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function generates:
+		// - zero baseline: thick grey line (baseType = "grey") or two thin black lines (baseType = "outlined")
+		// - pin: thin bar from the baseline, green (favorable) or red (unfavorable), capped at ±100%
+		// - pin head: solid black, or hatched when secondValueExpr is not blank
+		// - outlier triangle instead of the pin head when the variance is beyond ±100%
+		// - data label next to the pin head (NEW for a row without base value); label only on total rows
+		// - tooltip title and sort key (not visible in the picture)
+		//=================================================================================================
+		// CONFIGURATION and CALCULATIONS
+		//=================================================================================================
+		// When = 1, draws a rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+
+		// AC (actuals): solid dark fill of the pin head
+		VAR _ColorBlack = "#404040"
+
+		// Unfavorable business impact
+		VAR _ColorRed = "#E24B20"
+
+		// Favorable business impact
+		VAR _ColorGreen = "#08787D"
+
+		// Outline width applied to bar borders
+		VAR _OutlineWidth = 0.5
+
+		// Values of the current row; each measure is evaluated once
+		VAR _ValueSecond = secondValueExpr
+		VAR _ValueBase = baseValueExpr
+
+		// Combined value (actuals + forecast)
+		VAR _ValueCombined = mainValueExpr + _ValueSecond
+
+		// Special case: NEW item (positive combined value with no base for comparison)
+		VAR _IsNew =
+		    _ValueCombined > 0 && _ValueBase = 0
+
+		// Variance between combined value and base ([AC] + [FC] - [PY])
+		VAR _Variance = _ValueCombined - _ValueBase
+
+		// Whether the pin head should be hatched (secondary value is present)
+		VAR _IsHatched = NOT ISBLANK ( _ValueSecond )
+
+		// Variance between combined value and base in %
+		VAR _VariancePct =
+		    ROUND (
+		        DIVIDE ( _Variance, _ValueBase ) * 100,
+		        0
+		    )
+
+		// Scale: 100% is the longest pin
+		VAR _ValueMax = 100
+
+		// Enables sorting in Power BI by the relative variance: a sortable key inside the SVG code.
+		// 5000000000000 stands for 0% and one step for 0.01%; a NEW row (no base value) gets the highest key
+		VAR _Rank =
+		    IF (
+		        _IsNew,
+		        9999999999999,
+		        5000000000000 + ROUND ( DIVIDE ( _Variance, _ValueBase ) * 10000, 0 )
+		    )
+
+		// Caps extremely large variances at ±100% for visual consistency
+		VAR _ValueFix =
+		    SIGN ( _VariancePct ) * MIN ( 100, ABS ( _VariancePct ) )
+
+		// Whether the variance exceeds ±100% (outlier)
+		VAR _IsOutlier = ABS ( _VariancePct ) > 100
+
+		// Font size in px (also determines size and positioning of other chart elements)
+		VAR _Em = imageHeight * 0.6
+
+		// Is it a total row?
+		VAR _IsTotalRow = isTotalRow
+
+		// Total rows are emphasized with bold text
+		VAR _FontWeight = IF ( _IsTotalRow, "bold", "normal" )
+
+		// Horizontal space available for rendering the pin
+		VAR _SVG_ColumnWidth = imageWidth - _Em * 3
+
+		// X-position of the zero baseline in the diverging bar chart
+		VAR _AxisYPosition = imageWidth / 2
+
+		// Pin length representing variance magnitude (capped at 100%)
+		VAR _WidthValue =
+		    ROUND (
+		        DIVIDE ( ABS ( _ValueFix ), _ValueMax ) * _SVG_ColumnWidth
+		            * 0.28,
+		        0
+		    )
+
+		// Green for favorable, red for unfavorable (flipped by businessImpact)
+		VAR _BarColor =
+		    IF ( _Variance * businessImpact > 0, _ColorGreen, _ColorRed )
+
+		// Starting X-coordinate for the pin bar
+		VAR _X =
+		    SWITCH (
+		        TRUE (),
+		        _Variance >= 0, _AxisYPosition,
+		        _Variance < 0, _AxisYPosition - _WidthValue
+		    )
+
+		// X-position of the rectangular pin head
+		VAR _XPinhead =
+		    SWITCH (
+		        TRUE (),
+		        _Variance >= 0, _AxisYPosition + _WidthValue - _Em * 0.4,
+		        _Variance < 0, _AxisYPosition - _WidthValue - _Em * 0.3
+		    )
+
+		// Text anchor: determines horizontal alignment of the data label
+		VAR _Anchor = IF ( _Variance >= 0, "start", "end" )
+
+		// X-position for the data label: at triangle edge for outliers, at pinhead for normal
+		VAR _LabelX =
+		    SWITCH (
+		        TRUE (),
+		        _IsNew, _AxisYPosition,
+		        _IsOutlier && _Variance >= 0, _AxisYPosition + _WidthValue,
+		        _IsOutlier && _Variance < 0, _AxisYPosition - _WidthValue,
+		        _XPinhead
+		    )
+
+		// Horizontal offset of the data label relative to the anchor
+		VAR _DX =
+		    SWITCH (
+		        TRUE (),
+		        _IsNew, _Em * 0.3,
+		        _IsOutlier && _Variance >= 0, _Em * 0.65,
+		        _IsOutlier && _Variance < 0, -_Em * 0.65,
+		        _Variance >= 0, _Em * 0.7 + 5,
+		        -5
+		    )
+
+		// Actual text to display: "NEW" for new items, dataLabel otherwise
+		VAR _LabelText = IF ( _IsNew, "NEW", dataLabel )
+
+		//=================================================================================================
+		// SVG GENERATION: Build all SVG components
+		//=================================================================================================
+		// MIME type prefix for inline SVG data URI
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+
+		// SVG root element with width and height attributes
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='"
+		        & imageWidth
+		        & "' height='"
+		        & imageHeight
+		        & "'"
+		        & " >"
+
+		// SVG closing tag
+		VAR _SVG_Close = "</svg>"
+
+		// Tooltip text, shown when the picture is opened on its own. The base scenario is named by baseType:
+		// PY for "grey", BU for "outlined"
+		VAR _SVG_Title =
+		    "<title>Δ" & IF ( baseType = "outlined", "BU", "PY" ) & "%: " & dataLabel & "%</title>"
+
+		// One text style for the data label
+		VAR _SVG_Style =
+		    ( "<style>
+		            text {
+		                font-family: 'Segoe UI', sans-serif;
+		                font-size: "
+		        & _Em
+		        & "px;
+		                font-weight: "
+		        & _FontWeight
+		        & ";
+		                dominant-baseline: central;
+		            }
+		        </style>" )
+
+		// Hatched pattern definition for pinhead
+		VAR SVG_HatchedPattern =
+		    IF (
+		        _IsHatched,
+		        "/*hatched pattern*/
+		                    <defs>
+		                        <pattern id='diagonal-stripe' patternUnits='userSpaceOnUse' width='8' height='8'>
+		                            <rect x='0' y='0' width='8' height='8' fill='#FFFFFF' stroke-width='0' />
+		                            <path d='M-2,2 l4,-4 M0,8 l8,-8 M6,10 l4,-4' style='stroke:black; stroke-width:2' />
+		                        </pattern>
+		                    </defs>",
+		        ""
+		    )
+
+		// Comment-based sort key injected into SVG for sorting by a column with embedded SVG
+		VAR _SVG_SortBy = "/*SortBy:" & _Rank & "*/"
+
+		// Debug overlay
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />
+		         <rect id='rect-debug-box' x='0%' y='0%' width='"
+		            & imageWidth
+		            & "' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />
+		         <rect id='rect-debug-box' x='0%' y='0%' width='"
+		            & imageWidth / 2
+		            & "' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+
+		// Axis Y line width
+		VAR _AxisWidth = _Em * 0.3
+
+		// Zero baseline vertical line(s)
+		VAR _SVG_AxisY =
+		    SWITCH (
+		        baseType,
+		        "outlined",
+		            "<line id='line-axis-y-left' x1='"
+		                & ( _AxisYPosition - _AxisWidth / 2 )
+		                & "' x2='"
+		                & ( _AxisYPosition - _AxisWidth / 2 )
+		                & "' y1='0%' y2='100%' stroke='#000000' stroke-width='"
+		                & _OutlineWidth
+		                & "'></line>"
+		                & "<line id='line-axis-y-right' x1='"
+		                & ( _AxisYPosition + _AxisWidth / 2 )
+		                & "' x2='"
+		                & ( _AxisYPosition + _AxisWidth / 2 )
+		                & "' y1='0%' y2='100%' stroke='#000000' stroke-width='"
+		                & _OutlineWidth
+		                & "'></line>",
+		        // default: grey
+		        "<line id='line-axis-y' x1='" & _AxisYPosition & "' x2='"
+		            & _AxisYPosition
+		            & "' y1='0%' y2='100%' stroke='"
+		            & _ColorGrey
+		            & "' stroke-width='"
+		            & _AxisWidth
+		            & "'></line>"
+		    )
+
+		// Pin bar: thin colored bar representing variance magnitude
+		VAR _SVG_BarDeltaPY =
+		    "<rect id='rect-variance-pin' x='" & _X & "' width='"
+		        & _WidthValue
+		        & "' y='"
+		        & ( _Em * 0.6 + 2 )
+		        & "' height='"
+		        & _Em * 0.3
+		        & "' fill='"
+		        & _BarColor
+		        & "' stroke='white' stroke-width='0.5'></rect>"
+
+		// Pinhead fill: hatched when secondary value is present, solid black otherwise
+		VAR _PinheadFill =
+		    IF ( _IsHatched, "url(#diagonal-stripe)", _ColorBlack )
+
+		// Pinhead stroke
+		VAR _PinheadStroke = IF ( _IsHatched, _ColorBlack, "none" )
+
+		// Pin head marker (solid or hatched rectangle)
+		VAR _SVG_PinHead =
+		    "<rect id='rect-pinhead' x='" & _XPinhead & "' width='"
+		        & _Em * 0.7
+		        & "' y='"
+		        & ( _Em * 0.3 + 2 )
+		        & "' height='"
+		        & _Em * 0.9
+		        & "' fill='"
+		        & _PinheadFill
+		        & "' stroke='"
+		        & _PinheadStroke
+		        & "' stroke-width='"
+		        & _OutlineWidth
+		        & "'></rect>"
+
+		// Data label positioned next to pin or outlier triangle
+		VAR _SVG_TextDeltaPYLabel =
+		    "<text id='text-label' text-anchor='" & _Anchor & "' x='"
+		        & _LabelX
+		        & "' dx='"
+		        & _DX
+		        & "' y='"
+		        & ( imageHeight / 2 - _Em * 0.05 )
+		        & "'>"
+		        & _LabelText
+		        & "</text>"
+
+		// Outlier triangle marker for variances exceeding ±100%
+		VAR _SVG_Outlier =
+		    IF (
+		        _Variance >= 0,
+		        "<text id='markoutlier' dominant-baseline='central' text-anchor='start' x='"
+		            & ( _AxisYPosition + _WidthValue )
+		            & "' fill='"
+		            & _BarColor
+		            & "' y='"
+		            & ( imageHeight / 2 - _Em * 0.05 )
+		            & "'>"
+		            & UNICHAR ( 9656 )
+		            & "</text>",
+		        "<text id='markoutlier' dominant-baseline='central' text-anchor='end' x='"
+		            & ( _AxisYPosition - _WidthValue )
+		            & "' fill='"
+		            & _BarColor
+		            & "' y='"
+		            & ( imageHeight / 2 - _Em * 0.05 )
+		            & "'>"
+		            & UNICHAR ( 9666 )
+		            & "</text>"
+		    )
+
+		// Choose between pin head or outlier marker
+		VAR _SVG_PinHeadX =
+		    IF (
+		        _IsNew,
+		        "",
+		        IF (
+		            ISBLANK ( _VariancePct ),
+		            "",
+		            IF ( _IsOutlier, _SVG_Outlier, _SVG_PinHead )
+		        )
+		    )
+
+		// Data label for total rows (centered at the baseline)
+		VAR _SVG_TextDeltaPYLabelTotal =
+		    "<text id='text-label-total' text-anchor='middle' x='"
+		        & _AxisYPosition
+		        & "' y='50%'>"
+		        & _LabelText
+		        & "</text>"
+
+		// SVG markup for total rows (label only, no chart)
+		VAR _SVG_Total =
+		    _SVG_Header & _SVG_Open & _SVG_Title & _SVG_Style & _SVG_DebugBox
+		        & _SVG_TextDeltaPYLabelTotal
+		        & _SVG_Close
+
+		// SVG markup for detail rows (with all chart elements). The sort key comes right after the opening tag,
+		// in front of the tooltip: sorting a column by its pictures compares their text from the left
+		VAR _SVG_Row =
+		    _SVG_Header & _SVG_Open & _SVG_SortBy & _SVG_Title & _SVG_Style
+		        & _SVG_DebugBox
+		        & SVG_HatchedPattern
+		        & _SVG_AxisY
+		        & _SVG_PinHeadX
+		        & _SVG_BarDeltaPY
+		        & _SVG_TextDeltaPYLabel
+		        & _SVG_Close
+		VAR _Result = IF ( _IsTotalRow, _SVG_Total, _SVG_Row )
+		RETURN
+		    _Result
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a compact bar chart (SVG image) that compares an actual with a base value and marks the absolute variance between them
+/// Values must be nonnegative. All rows share one scale: the highest actual or base value across ALLSELECTED of the dimension.
+/// @param {scalar} mainValueExpr
+/// usage example: [AC] (actual value, solid black bar, e.g., 5000)
+/// @param {scalar} baseValueExpr
+/// usage example: [PY] (previous period/base value, grey bar, e.g., 4500)
+/// @param {anyref} dimensionColumn
+/// usage example: 'Category'[Category] (dimension column used to evaluate visible maximum for scaling)
+/// @param {int64} imageWidth
+/// usage example: 0 (default width 300px; use >0 for custom width in px)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells, includes PY bar, AC bar, and red/green variance bar)
+function 'PowerofBI.IBCS.BarChart.WithAbsoluteVariance' =
+		(
+		    // actual value, solid black bar: [AC]
+		    mainValueExpr: SCALAR EXPR,
+		    // previous period/base value, grey bar: [PY]
+		    baseValueExpr: SCALAR EXPR,
+		    // dimension column for visible maximum scaling: 'Category'[Category]
+		    dimensionColumn: ANYREF EXPR,
+		    // image width, 0 = default 300px: 0
+		    imageWidth: INT64 VAL,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function outputs a compact horizontal bar chart with AC vs PY and a variance marker.
+		//
+		// This function generates:
+		// - PY baseline bar (grey) positioned at top
+		// - AC main bar (dark) overlaid and offset below PY bar
+		// - Red/green variance bar showing difference between AC and PY
+		// - AC value label positioned at end of AC bar (direction-aware alignment)
+		// - Auto-scaling based on ALLSELECTED maximum across the dimension
+		// - Adjustable width for tight table cells
+		// - businessImpact parameter: -1 inverts color semantics (cost KPIs)
+		//=================================================================================================
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+
+		// Unfavorable business impact
+		VAR _ColorRed = "#E24B20"
+
+		// Favorable business impact
+		VAR _ColorGreen = "#08787D"
+
+		// Font size in points
+		VAR _FontSizePt = 18
+
+		// SVG width (default 300px)
+		VAR _SVG_Width = IF ( imageWidth = 0, 300, imageWidth )
+
+		// Right padding
+		VAR _RightPad = 5
+
+		// Label padding
+		VAR _LabelPad = 5
+
+		// Font size in pixels (SVG uses px, not pt)
+		VAR _Em = ROUND ( _FontSizePt * 4 / 3, 0 )
+
+		//=================================================================================================
+		// VALUES
+		//=================================================================================================
+		// Actual value (main bar)
+		VAR _ValueAC = mainValueExpr
+
+		// Previous year value (baseline bar)
+		VAR _ValuePY = baseValueExpr
+
+		// Variance: AC - PY
+		VAR _DeltaPY =
+		    IF ( ISBLANK ( _ValuePY ), BLANK (), _ValueAC - _ValuePY )
+
+		// Max visible value (AC or PY) used for horizontal scaling
+		VAR _MaxValue =
+		    VAR _Items =
+		        // values of all visible items, read from the model once
+		        ADDCOLUMNS (
+		            ALLSELECTED ( dimensionColumn ),
+		            "@Main", CALCULATE ( mainValueExpr ),
+		            "@Base", CALCULATE ( baseValueExpr )
+		        )
+		    RETURN
+		        MAX ( MAXX ( _Items, [@Main] ), MAXX ( _Items, [@Base] ) )
+
+		//=================================================================================================
+		// BAR DIMENSIONS
+		//=================================================================================================
+		// Available width for bars
+		VAR _SVG_ColumnWidth = _SVG_Width - _RightPad
+
+		// PY bar width in pixels
+		VAR _WidthPY =
+		    ROUND ( DIVIDE ( _ValuePY, _MaxValue ) * _SVG_ColumnWidth, 0 )
+
+		// AC bar width in pixels
+		VAR _WidthAC =
+		    ROUND ( DIVIDE ( _ValueAC, _MaxValue ) * _SVG_ColumnWidth, 0 )
+
+		// Variance bar width (difference between AC and PY)
+		VAR _WidthDeltaPY =
+		    IF ( ISBLANK ( _ValuePY ), 0, ABS ( _WidthAC - _WidthPY ) - 1 )
+
+		//=================================================================================================
+		// VARIANCE BAR POSITION & STYLING
+		//=================================================================================================
+		// Variance bar X position
+		VAR _X =
+		    SWITCH (
+		        TRUE (),
+		        _DeltaPY >= 0, _WidthPY,
+		        _WidthAC
+		    ) + 1
+
+		// Variance bar Y position
+		VAR _Y =
+		    SWITCH (
+		        TRUE (),
+		        _DeltaPY >= 0, ROUNDUP ( _Em * 0.25, 0 ),
+		        ROUNDUP ( _Em * 0.75, 0 )
+		    )
+
+		// Variance bar color (flipped by businessImpact)
+		VAR _BarColor =
+		    IF ( _DeltaPY * businessImpact > 0, _ColorGreen, _ColorRed )
+
+		// Label positioning
+		VAR _LabelOffsetX =
+		    IF ( _DeltaPY = 0, _LabelPad, SIGN ( _DeltaPY ) * _LabelPad )
+		VAR _TextAnchor = IF ( _DeltaPY >= 0, "start", "end" )
+		VAR _TextColor = IF ( _DeltaPY >= 0, "black", "white" )
+
+		//=================================================================================================
+		// SVG ASSEMBLY
+		//=================================================================================================
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+		VAR _SVG =
+		    "data:image/svg+xml;utf8,"
+		        & "<svg xmlns='http://www.w3.org/2000/svg'>"
+		        & _SVG_DebugBox
+		        & "<rect x='0' y='0' width='"
+		        & _WidthPY
+		        & "' height='"
+		        & _Em
+		        & "' fill='"
+		        & _ColorGrey
+		        & "' stroke='"
+		        & _ColorGrey
+		        & "' />"
+		        & "<rect x='0' y='"
+		        & ROUND ( _Em * 0.25, 0 )
+		        & "' width='"
+		        & _WidthAC
+		        & "' height='"
+		        & _Em
+		        & "' fill='"
+		        & _ColorBlack
+		        & "' stroke='"
+		        & _ColorBlack
+		        & "' />"
+		        & "<rect x='"
+		        & _X
+		        & "' y='"
+		        & _Y
+		        & "' width='"
+		        & _WidthDeltaPY
+		        & "' height='"
+		        & ROUND ( _Em * 0.25, 0 )
+		        & "' fill='"
+		        & _BarColor
+		        & "' stroke='"
+		        & _BarColor
+		        & "' />"
+		        & "<text x='"
+		        & _WidthAC
+		        & "' dx='"
+		        & _LabelOffsetX
+		        & "' y='"
+		        & _Em * 0.75 - 2
+		        & "' text-anchor='"
+		        & _TextAnchor
+		        & "' fill='"
+		        & _TextColor
+		        & "'>"
+		        & _ValueAC
+		        & "</text>"
+		        & "<style>text{font-family:'Segoe UI',sans-serif;font-size:"
+		        & _Em
+		        & "px;dominant-baseline:central;}</style>"
+		        & "</svg>"
+		RETURN
+		    _SVG
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a column chart that shows actual values, previous period values, plan, forecast and variance bars
+/// @param {scalar} actualValueExpr
+/// usage example: [AC] (actual value, e.g., 5000)
+/// @param {scalar} previousYearValueExpr
+/// usage example: [PY] (previous year value, e.g., 4500)
+/// @param {scalar} planValueExpr
+/// usage example: [PL] (plan/budget value, e.g., 4800)
+/// @param {scalar} forecastValueExpr
+/// usage example: [FC] (forecast value, e.g., 5200)
+/// @param {anyref} periodColumn
+/// usage example: 'Date'[Month] (column that holds period for X-axis)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.ColumnChart.WithAbsoluteVariance' =
+		(
+		    // actual value, solid black column: [AC]
+		    actualValueExpr: SCALAR EXPR,
+		    // previous year value, grey triangle: [PY]
+		    previousYearValueExpr: SCALAR EXPR,
+		    // plan (budget) value, outlined column: [PL]
+		    planValueExpr: SCALAR EXPR,
+		    // forecast value, hatched column where there is no actual value: [FC]
+		    forecastValueExpr: SCALAR EXPR,
+		    // column that holds the period for the X-axis: 'Date'[Month]
+		    periodColumn: ANYREF EXPR,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function renders an IBCS-styled vertical column chart for monthly values with variance markers.
+		//
+		// This function generates:
+		// - Actuals as solid black columns; forecasts as hatched columns when actuals are blank
+		// - Plan (budget) as outlined white columns and previous year as grey triangles
+		// - Red/green variance bar comparing AC/FC against plan
+		// - Data labels above bars and period labels beneath the plot, scaled across ALLSELECTED periods
+		// - businessImpact parameter: -1 inverts color semantics (cost KPIs)
+		//=================================================================================================
+		// 1. INPUT CALCULATIONS AND CONTEXT
+		//===============================================
+
+		// Values of the current period. Each measure is evaluated once here and reused below
+		VAR _ValueAC = actualValueExpr
+		VAR _ValuePL = planValueExpr
+
+		// Actual value if available, otherwise forecast
+		VAR _ValueACFC = COALESCE ( _ValueAC, forecastValueExpr )
+
+		// All selected periods, for a scale shared by all of them
+		VAR _AllPeriods = ALLSELECTED ( periodColumn )
+
+		// Current period (month)
+		VAR _Period = SELECTEDVALUE ( periodColumn )
+
+		VAR _MaxValue =
+		    // Find maximum value among AC, FC, PL, PY across all selected periods (for chart scaling)
+		    MAXX (
+		        _AllPeriods,
+		        MAXX (
+		            {
+		                CALCULATE ( previousYearValueExpr ),
+		                CALCULATE ( planValueExpr ),
+		                CALCULATE ( actualValueExpr ),
+		                CALCULATE ( forecastValueExpr )
+		            },
+		            [Value]
+		        )
+		    )
+		VAR _MainScenario =
+		    // Define whether we're in Actuals or Forecast mode
+		    IF ( ISBLANK ( _ValueAC ), "FC", "AC" )
+
+		//===============================================
+		// 2. FORMATTING CONFIGURATION
+		//===============================================
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+		// Unfavorable business impact
+		VAR _ColorRed = "#E24B20"
+		// Favorable business impact
+		VAR _ColorGreen = "#08787D"
+		VAR _FontSizePt = 16
+		VAR _Em = _FontSizePt * 4 / 3
+		VAR _SVGHeight = 300
+		VAR _SVGWidth = 46
+		VAR _Margin = 10
+		VAR _CategoryWidth = _SVGWidth + _Margin
+		VAR _HeaderHeight = _Em * 1.5
+		VAR _FooterHeight = _Em * 1.5
+		VAR _ColumnWidth = _CategoryWidth * 2 / 3
+		VAR _ColumnShift = _CategoryWidth * 1 / 9
+		VAR _SVG_Body = _SVGHeight - _HeaderHeight - _FooterHeight
+
+		//===============================================
+		// 3. VALUE-TO-PIXEL CONVERSIONS
+		//===============================================
+
+		VAR _HeightACFC = ( _ValueACFC / _MaxValue ) * _SVG_Body
+		VAR _YACFC = _SVG_Body - _HeightACFC + _HeaderHeight
+		VAR _HeightPL =
+		    ( _ValuePL / _MaxValue ) * _SVG_Body
+		VAR _YPL = _SVG_Body - _HeightPL + _HeaderHeight
+		VAR _HeightPY =
+		    ( previousYearValueExpr / _MaxValue ) * _SVG_Body
+		VAR _YPY = _SVG_Body - _HeightPY + _HeaderHeight
+
+		//===============================================
+		// 4. SVG LAYOUT & DEFINITIONS
+		//===============================================
+
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='" & _SVGWidth & "' height='" & _SVGHeight & "'>"
+		VAR _SVG_Close = "</svg>"
+		VAR _SVG_Style =
+		    "
+					    <style>
+					      <![CDATA[
+					        text {
+					          font-family: 'Segoe UI', sans-serif;
+					          font-size: "
+		        & _FontSizePt
+		        & "pt;
+					          dominant-baseline: central;
+					        }
+					      ]]>
+					    </style>"
+		VAR SVG_HatchedPattern =
+		    "
+					    <defs>
+					      <pattern id='diagonal-stripe' patternUnits='userSpaceOnUse' width='4' height='4'>
+					        <rect x='0' y='0' width='4' height='4' fill='#FFFFFF' stroke-width='0'/>
+					        <path d='M-1,1 l2,-2 M0,4 l4,-4 M3,5 l2,-2' style='stroke:black; stroke-width:1' />
+					      </pattern>
+					    </defs>"
+
+		//===============================================
+		// 5. CHART ELEMENTS (SVG PRIMITIVES)
+		//===============================================
+
+		VAR _SVG_PL =
+		    "<rect x='1' width='" & _ColumnWidth & "' y='" & _YPL
+		        & "' height='"
+		        & _HeightPL
+		        & "' stroke-width='1' stroke='#000000' fill='#FFFFFF'></rect>"
+		VAR _SVG_ACFC =
+		    "<rect x='" & 1 + _ColumnShift & "' width='" & _ColumnWidth
+		        & "' y='"
+		        & _YACFC
+		        & "' height='"
+		        & _HeightACFC
+		        & "' stroke-width='1' stroke='#000000' fill='"
+		        & IF (
+		            _MainScenario = "AC",
+		            _ColorBlack,
+		            "url(#diagonal-stripe)"
+		        )
+		        & "'></rect>"
+
+		// Variance color (flipped by businessImpact)
+		VAR _VarianceColor =
+		    IF (
+		        ( _ValueACFC - _ValuePL ) * businessImpact >= 0,
+		        _ColorGreen,
+		        _ColorRed
+		    )
+		VAR _SVG_Variance =
+		    "<rect x='"
+		        & IF (
+		            _ValueACFC >= _ValuePL,
+		            1,
+		            1 + _ColumnWidth
+		        )
+		        & "' width='"
+		        & _ColumnShift
+		        & "' y='"
+		        & MIN ( _YACFC, _YPL )
+		        & "' height='"
+		        & ABS ( _YACFC - _YPL )
+		        & "' stroke-width='1' stroke='"
+		        & _VarianceColor
+		        & "' fill='"
+		        & _VarianceColor
+		        & "'></rect>"
+		VAR _SVG_PY =
+		    "<defs><polygon id='Triangle' stroke-width='1.5' stroke='#FFFFFF' fill='"
+		        & _ColorGrey
+		        & "' points='0 0, 14 7, 0 14' /></defs>
+					        <use x='0' y='"
+		        & _YPY - 8
+		        & "' href='#Triangle'/>"
+		VAR _SVG_DataLabel =
+		    "<text text-anchor='middle' x='"
+		        & 1 + _ColumnShift + _ColumnWidth / 2
+		        & "' y='"
+		        & _YACFC - _Em * 0.8
+		        & "' paint-order='stroke' stroke='#FFFFFF' stroke-width='3'>"
+		        & _ValueACFC
+		        & "</text>"
+		VAR _SVG_PeriodLabel =
+		    "<text text-anchor='middle' x='"
+		        & 1 + _ColumnShift + _ColumnWidth / 2
+		        & "' y='"
+		        & _HeaderHeight + _SVG_Body + _Em * 0.8
+		        & "' paint-order='stroke' stroke='#FFFFFF' stroke-width='1'>"
+		        & _Period
+		        & "</text>"
+
+		//===============================================
+		// 6. CONCATENATE SVG COMPONENTS
+		//===============================================
+
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+		VAR _SVG =
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _SVG_PL
+		        & _SVG_ACFC
+		        & _SVG_Variance
+		        & _SVG_PY
+		        & _SVG_DataLabel
+		        & _SVG_PeriodLabel
+		        & _SVG_Style
+		        & SVG_HatchedPattern
+		        & _SVG_Close
+		RETURN
+		    _SVG
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a wide column chart (SVG image, one period per call) showing absolute values and their variance (supports positive and negative values)
+/// @param {scalar} valueAC
+/// usage example: [AC] (actual value, solid black, e.g., 5000)
+/// @param {scalar} valuePY
+/// usage example: [PY] (previous year/base value, grey, e.g., 4500)
+/// @param {scalar} scaleMax
+/// usage example: MAXX ( ALLSELECTED ( 'Category' ), MAX ( ABS ( [AC] ), ABS ( [PY] ) ) ) (maximum value for scaling; a quarter of the height is kept for negative values, so pass at least three times the size of the lowest negative value)
+/// @param {string} periodLabel
+/// usage example: SELECTEDVALUE ( 'Date'[Month Name] ) (axis X label, e.g., "January"; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( [AC] - [PY], "+#,0;-#,0;=" ) (data label, e.g., "+500"; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.ColumnChart.AbsoluteVarianceWide' =
+		(
+		    // actual value, solid black column: [AC]
+		    valueAC: SCALAR VAL,
+		    // previous year (base) value, grey column: [PY]
+		    valuePY: SCALAR VAL,
+		    // maximum value for scaling, shared by all periods: MAXX ( ALLSELECTED ( 'Category' ), MAX ( ABS ( [AC] ), ABS ( [PY] ) ) )
+		    scaleMax: SCALAR VAL,
+		    // period label under the column: "January"
+		    periodLabel: STRING VAL,
+		    // formatted data label: FORMAT ( [AC] - [PY], "+#,0;-#,0;=" )
+		    dataLabel: STRING VAL,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function renders a wide single-column visual comparing AC vs PY with a variance bar.
+		//
+		// This function generates:
+		// - PY reference column (grey) with AC overlay (supports positive & negative values)
+		// - Red/green variance bar between AC and PY (left out when the difference is 1px or less)
+		// - Data and period labels sized for matrix/table cell embedding
+		// - businessImpact parameter: -1 inverts color semantics (cost KPIs)
+		//
+		// Not drawn: a hatched forecast column is prepared in the code but switched off (_ValueSecond is BLANK ()).
+		//=================================================================================================
+		// Required business values
+		//=================================================================================================
+		// Actual value (main column)
+		VAR _ValueMain = valueAC
+		// Prior Year value (reference / base)
+		VAR _ValueBase = valuePY
+		// Forecast value (second column, disabled for now)
+		VAR _ValueSecond = BLANK ()
+		// Month label displayed under the column
+		VAR _PeriodLabel = periodLabel
+		// Maximum value across visible months, used for vertical scaling
+		VAR _MaxValue = ABS ( scaleMax )
+		// Text shown above / inside the column
+		VAR _DataLabel = dataLabel
+		//=================================================================================================
+		// Colors & typography
+		//=================================================================================================
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+		// Unfavorable business impact
+		VAR _ColorRed = "#E24B20"
+		// Favorable business impact
+		VAR _ColorGreen = "#08787D"
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+
+		// Font size in points (Power BI-friendly)
+		VAR _FontSizePt = 16
+
+		// Font size converted to pixels (SVG uses px)
+		VAR _Em = _FontSizePt * 4 / 3
+
+		//=================================================================================================
+		// SVG canvas & layout
+		//=================================================================================================
+		// Canvas size (must match visual formatting in Power BI)
+		VAR _SVGHeight = 280
+		VAR _SVGWidth = 55
+
+		// Extra margin added by Power BI matrix cells (kept explicit)
+		VAR _Margin = 0
+
+		// Logical category width (column + margin)
+		VAR _CategoryWidth = _SVGWidth + _Margin
+
+		// Reserved areas for labels
+		VAR _HeaderHeight = _Em * 1.5      // data label
+		VAR _FooterHeight = _Em * 1.5      // period label
+		// Plotting area (available height for columns)
+		VAR _SVG_Body = _SVGHeight - _HeaderHeight - _FooterHeight
+
+		// Reserve 75% of body above 0 and 25% below 0 so negative bars extend below the 0 baseline
+		VAR _PositiveHeight = _SVG_Body * 0.75
+		VAR _YZero = _HeaderHeight + _PositiveHeight
+
+		// Column width: 2/3 of category width (IBCS proportion)
+		VAR _ColumnWidth = ROUND ( _CategoryWidth * 2 / 3, 0 )
+
+		// Horizontal shift to offset AC/FC from base column
+		VAR _ColumnShift = ROUND ( _CategoryWidth / 9, 0 )
+
+		//=================================================================================================
+		// Column heights & Y positions
+		// (SVG Y=0 is at the top, so higher values mean lower on screen)
+		//=================================================================================================
+		VAR _ACFC = COALESCE ( _ValueMain, 0 ) + COALESCE ( _ValueSecond, 0 )
+
+		// Signed pixel offsets from _YZero (positive goes up, negative goes down)
+		VAR _TopAC =
+		    _YZero - ROUND ( DIVIDE ( _ValueMain, _MaxValue ) * _PositiveHeight, 0 )
+		VAR _TopFC =
+		    _YZero - ROUND ( DIVIDE ( _ACFC, _MaxValue ) * _PositiveHeight, 0 )
+		VAR _TopPL =
+		    _YZero - ROUND ( DIVIDE ( _ValueBase, _MaxValue ) * _PositiveHeight, 0 )
+
+		// Non-negative rect bounds for SVG
+		VAR _RectYAC = MIN ( _TopAC, _YZero )
+		VAR _RectHeightAC = ABS ( _TopAC - _YZero )
+		VAR _RectYPL = MIN ( _TopPL, _YZero )
+		VAR _RectHeightPL = ABS ( _TopPL - _YZero )
+		VAR _RectYFC = MIN ( _TopFC, _TopAC )
+		VAR _RectHeightFC = ABS ( _TopFC - _TopAC )
+
+		//=================================================================================================
+		// SVG scaffolding
+		//=================================================================================================
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' height='"
+		        & _SVGHeight
+		        & "' width='"
+		        & _SVGWidth
+		        & "'>"
+		VAR _SVG_Close = "</svg>"
+
+		// Shared SVG text styling
+		VAR _SVG_Style =
+		    "<style>text{font-family:'Segoe UI', sans-serif;font-size:"
+		        & _Em
+		        & "px;dominant-baseline:middle;}</style>"
+
+		//=================================================================================================
+		// Optional hatched pattern (Forecast column)
+		//=================================================================================================
+		VAR SVG_HatchedPattern =
+		    "<defs><pattern id='diagonal-stripe' patternUnits='userSpaceOnUse' width='8' height='8'>"
+		        & "<rect width='8' height='8' fill='#FFFFFF'/>"
+		        & "<path d='M-2,2 l4,-4 M0,8 l8,-8 M6,10 l4,-4' style='stroke:black; stroke-width:2'/>"
+		        & "</pattern></defs>"
+
+		//=================================================================================================
+		// Column shapes & 0-baseline
+		//=================================================================================================
+		// Base (PY) column
+		VAR _SVG_Base =
+		    "<rect x='1' width='" & _ColumnWidth & "' y='" & _RectYPL
+		        & "' height='"
+		        & _RectHeightPL
+		        & "' fill='"
+		        & _ColorGrey
+		        & "' stroke='"
+		        & _ColorGrey
+		        & "' stroke-width='1' />"
+
+		// Actual (AC) column
+		VAR _SVG_AC =
+		    "<rect x='" & 1 + _ColumnShift & "' width='" & _ColumnWidth
+		        & "' y='"
+		        & _RectYAC
+		        & "' height='"
+		        & _RectHeightAC
+		        & "' fill='"
+		        & _ColorBlack
+		        & "' stroke='#000000' stroke-width='1' />"
+
+		// Forecast (FC) column – rendered only if value exists
+		VAR _SVG_FC =
+		    IF (
+		        ISBLANK ( _ValueSecond ),
+		        "",
+		        "<rect x='" & 1 + _ColumnShift & "' width='" & _ColumnWidth
+		            & "' y='"
+		            & _RectYFC
+		            & "' height='"
+		            & _RectHeightFC
+		            & "' fill='url(#diagonal-stripe)' stroke='#000000' stroke-width='1' />"
+		    )
+
+		// Horizontal 0 baseline
+		VAR _SVG_ZeroLine =
+		    "<line x1='0' y1='" & _YZero & "' x2='" & _SVGWidth & "' y2='" & _YZero
+		        & "' stroke='#000000' stroke-width='1' />"
+
+		//=================================================================================================
+		// Variance bar (AC + FC vs PY)
+		//=================================================================================================
+		// Variance color based on sign and businessImpact
+		VAR _VarianceColor =
+		    IF (
+		        ( _ACFC - _ValueBase ) * businessImpact >= 0,
+		        _ColorGreen,
+		        _ColorRed
+		    )
+
+		VAR _VarianceHeight = MAX ( 0, ABS ( _TopFC - _TopPL ) - 1 )
+
+		// Thin vertical bar indicating variance magnitude
+		VAR _SVG_Variance =
+		    IF (
+		        _VarianceHeight <= 0,
+		        "",
+		        "<rect x='"
+		            & IF (
+		                _ACFC >= _ValueBase,
+		                _ColumnShift,
+		                _ColumnWidth - _ColumnShift * 4
+		            )
+		                + 1
+		            & "' width='"
+		            & _ColumnShift * 4
+		            & "' y='"
+		            & MIN ( _TopFC, _TopPL )
+		            & "' height='"
+		            & _VarianceHeight
+		            & "' fill='"
+		            & _VarianceColor
+		            & "' stroke='"
+		            & _VarianceColor
+		            & "' stroke-width='1' />"
+		    )
+
+		//=================================================================================================
+		// Labels
+		//=================================================================================================
+		VAR _IsInsidePositive =
+		    _ACFC >= 0 && _ACFC < _ValueBase && _RectHeightAC + _RectHeightFC > _Em * 1.25
+		VAR _IsInsideNegative =
+		    _ACFC < 0 && _ACFC > _ValueBase && _RectHeightAC + _RectHeightFC > _Em * 1.25
+		VAR _NegativeOutsideLabelY =
+		    MIN ( MAX ( _TopFC, _TopPL ) + _Em * 0.65, _HeaderHeight + _SVG_Body - _Em * 0.2 )
+		VAR _NegativeLabelBlocked =
+		    _ACFC < 0
+		        && _NegativeOutsideLabelY - _Em * 0.5 < MAX ( _TopFC, _TopPL )
+		VAR _MoveNegativeLabelAboveZero =
+		    _NegativeLabelBlocked && _ValueMain < 0 && _ValueBase < 0
+
+		// Data label Y position (above positive bars, below negative bars, or above 0 when a negative label would overlap a bar)
+		VAR _LabelY =
+		    SWITCH (
+		        TRUE (),
+		        _IsInsidePositive, _TopFC + _Em * 0.7,
+		        _IsInsideNegative, _TopFC - _Em * 0.7,
+		        _MoveNegativeLabelAboveZero, _YZero - _Em * 0.7,
+		        _ACFC < 0, _NegativeOutsideLabelY,
+		        MIN ( _TopFC, _TopPL ) - _Em * 0.5
+		    )
+		VAR _LabelColor =
+		    IF (
+		        _IsInsidePositive || _IsInsideNegative,
+		        "#FFFFFF",
+		        "#000000"
+		    )
+
+		// Data label: the text passed in dataLabel
+		VAR _SVG_DataLabel =
+		    "<text text-anchor='middle' x='" & 1 + _ColumnShift + _ColumnWidth / 2
+		        & "' y='"
+		        & _LabelY
+		        & "' fill='"
+		        & _LabelColor
+		        & "'>"
+		        & _DataLabel
+		        & "</text>"
+
+		// Period (month) label
+		VAR _SVG_PeriodLabel =
+		    "<text text-anchor='middle' x='"
+		        & 1 + _ColumnShift + _ColumnWidth / 2
+		        & "' y='"
+		        & _HeaderHeight + _SVG_Body + _Em * 0.8
+		        & "'>"
+		        & _PeriodLabel
+		        & "</text>"
+
+		//=================================================================================================
+		// Final SVG assembly
+		//=================================================================================================
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+		VAR _SVG =
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox
+		        & _SVG_Base & _SVG_AC & _SVG_FC & _SVG_ZeroLine & _SVG_Variance
+		        & _SVG_DataLabel
+		        & _SVG_PeriodLabel
+		        & _SVG_Style
+		        & SVG_HatchedPattern
+		        & _SVG_Close
+		RETURN
+		    _SVG
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates small multiple column charts for absolute values, absolute variance, or relative variance.
+/// When Select All is active (no single category selected), renders selectAllExpr as Absolute Values chart.
+/// @param {string} chartType
+/// usage example: "Absolute Values", "Absolute" (absolute variance) or "Relative" (relative variance) (chart type; any other text is treated as "Absolute")
+/// @param {anyref} categoryColumn
+/// usage example: 'Country'[Country] (column with a list of categories for individual cards)
+/// @param {anyref} periodColumn
+/// usage example: 'Year'[Year] (column with a list of periods for X-axis values; whole numbers such as years, because the function calculates with them)
+/// @param {anyref} absoluteMeasure
+/// usage example: [Average Sales] (absolute values measure, used when chartType is "Absolute Values")
+/// @param {anyref} deltaAbsoluteMeasure
+/// usage example: [Delta Average Sales] (absolute variance measure, e.g., 500)
+/// @param {anyref} deltaPctMeasure
+/// usage example: [Delta Average Sales %] (relative variance measure as whole number, e.g., 15 for +15%)
+/// @param {scalar} endOfActual
+/// usage example: [EndOfActualPeriod] (last period with actual data; periods after this are treated as planned)
+/// @param {scalar} sortOrderExpr
+/// usage example: [Sales Total] (measure used for card sort order; add to Tooltips field in visual)
+/// @param {int64} imageWidth
+/// usage example: 0 (default width 350px; use >0 for custom width in px)
+/// @param {int64} imageHeight
+/// usage example: 0 (default height 220px; use >0 for custom height in px)
+/// @param {int64} businessImpact
+/// usage example: 1 (1: positive delta is green, e.g., sales; -1: positive delta is red, e.g., cost)
+/// @param {string} categoryLabel
+/// usage example: "Average of all countries" (title text for Select All card; count appended as '(N)')
+/// @param {scalar} selectAllExpr
+/// usage example: [Average Sales] (measure to display on Select All button; pass BLANK() to show nothing)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.ColumnChart.SmallMultiple' =
+		(
+		    // chart type: "Absolute Values", "Absolute" (absolute variance) or "Relative" (relative variance)
+		    chartType: STRING VAL,
+		    // column with categories for individual cards: 'Country'[Country]
+		    categoryColumn: ANYREF EXPR,
+		    // column with periods for X-axis values: 'Year'[Year]
+		    periodColumn: ANYREF EXPR,
+		    // absolute values measure: [Average Sales]
+		    absoluteMeasure: ANYREF EXPR,
+		    // absolute variance measure: [Delta Average Sales]
+		    deltaAbsoluteMeasure: ANYREF EXPR,
+		    // relative variance measure (whole number): [Delta Average Sales %]
+		    deltaPctMeasure: ANYREF EXPR,
+		    // last period with actual data: [EndOfActualPeriod]
+		    endOfActual: SCALAR VAL,
+		    // measure for card sort order (add to Tooltips): [Sales Total]
+		    sortOrderExpr: SCALAR EXPR,
+		    // image width, 0 = default 350px: 0
+		    imageWidth: INT64 VAL,
+		    // image height, 0 = default 220px: 0
+		    imageHeight: INT64 VAL,
+		    // business impact: 1 (positive delta is green) or -1 (positive delta is red)
+		    businessImpact: INT64 VAL,
+		    // title text for Select All card: "Average of all countries"
+		    categoryLabel: STRING VAL,
+		    // measure to display on Select All button: [Average Sales]
+		    selectAllExpr: SCALAR EXPR
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function draws small multiple column charts for absolute values, absolute variance,
+		// or relative variance. When Select All is active (no single category selected), renders
+		// selectAllExpr as an Absolute Values chart.
+		//
+		// This function generates:
+		// - Three chart modes: Absolute Values, Absolute Variance, Relative Variance
+		// - Select All card with bold title and category count
+		// - AC (solid) vs PL (outlined) column styling per period
+		// - Relative variance rendered as pin charts with colored bars
+		// - Period labels at start, middle, and end of axis: on the Select All card, or on the first card
+		//   (highest sortOrderExpr) when there is no Select All card
+		// - businessImpact parameter: -1 inverts color semantics (cost KPIs)
+		//=================================================================================================
+		// CONTEXT AND MODE DETECTION
+		//===============================================
+		VAR _Category = SELECTEDVALUE ( categoryColumn )
+		VAR _IsSelectAll = ISBLANK ( _Category )
+		VAR _IsRelativeVariance =
+		    NOT _IsSelectAll && ( UPPER ( chartType ) = "RELATIVE" )
+		VAR _IsAbsoluteValues =
+		    _IsSelectAll || UPPER ( chartType ) = "ABSOLUTE VALUES"
+		VAR _CategoryCount =
+		    IF (
+		        _IsSelectAll,
+		        COUNTROWS ( ALLSELECTED ( categoryColumn ) )
+		    )
+		VAR _TitleText =
+		    IF (
+		        _IsSelectAll,
+		        categoryLabel & " (" & _CategoryCount & ")",
+		        _Category
+		    )
+		VAR _CategoryRank =
+		    IF (
+		        _IsSelectAll,
+		        1,
+		        RANKX (
+		            ALLSELECTED ( categoryColumn ),
+		            CALCULATE ( sortOrderExpr ),
+		            ,
+		            DESC
+		        )
+		    )
+		VAR _HasSelectAllCard =
+		    NOT ISBLANK (
+		        CALCULATE (
+		            selectAllExpr,
+		            ALL ( categoryColumn )
+		        )
+		    )
+		VAR _ShowPeriodLabels =
+		    IF (
+		        _IsSelectAll,
+		        TRUE (),
+		        IF ( _HasSelectAllCard, FALSE (), _CategoryRank = 1 )
+		    )
+
+		//===============================================
+		// DATA TABLE
+		//===============================================
+		VAR _DataTable =
+		    ADDCOLUMNS (
+		        VALUES ( periodColumn ),
+		        "@Period", periodColumn,
+		        "@IsActual", periodColumn <= endOfActual,
+		        "@Value",
+		            IF (
+		                _IsSelectAll,
+		                CALCULATE ( selectAllExpr ),
+		                IF (
+		                    _IsAbsoluteValues,
+		                    CALCULATE ( absoluteMeasure ),
+		                    IF (
+		                        _IsRelativeVariance,
+		                        CALCULATE ( deltaPctMeasure ),
+		                        CALCULATE ( deltaAbsoluteMeasure )
+		                    )
+		                )
+		            )
+		    )
+		VAR _HasOwnData = NOT ISBLANK ( MAXX ( _DataTable, [@Value] ) )
+		VAR _TableDataWithRowNum =
+		    ADDCOLUMNS (
+		        _DataTable,
+		        "@rowNum",
+		            ROWNUMBER ( _DataTable, ORDERBY ( [@Period], ASC ) )
+		    )
+
+		//===============================================
+		// PERIOD HELPERS
+		//===============================================
+		VAR _PLPeriodStart = endOfActual + 1
+		VAR _PeriodStart = MIN ( periodColumn )
+		VAR _PeriodEnd = MAX ( periodColumn )
+		VAR _PeriodMiddle = ROUND ( ( _PeriodStart + _PeriodEnd ) / 2, 0 )
+
+		//===============================================
+		// SCALING (cross-category max/min)
+		//===============================================
+		VAR _AllColumns =
+		    CALCULATETABLE (
+		        SUMMARIZECOLUMNS (
+		            periodColumn,
+		            categoryColumn,
+		            "@Value",
+		                IF (
+		                    _IsAbsoluteValues,
+		                    absoluteMeasure,
+		                    IF (
+		                        _IsRelativeVariance,
+		                        deltaPctMeasure,
+		                        deltaAbsoluteMeasure
+		                    )
+		                )
+		        ),
+		        ALL ( periodColumn ),
+		        ALL ( categoryColumn )
+		    )
+		VAR _MaxValue = MAXX ( _AllColumns, [@Value] )
+		VAR _MinValue = MINX ( _AllColumns, [@Value] )
+
+		//===============================================
+		// FORMATTING CONFIGURATION
+		//===============================================
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// Unfavorable business impact
+		VAR _ColorRed = "#E24B20"
+		// Favorable business impact
+		VAR _ColorGreen = "#08787D"
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+		// BU/PL: white fill with dark outline
+		VAR _ColorWhite = "#FFFFFF"
+		// Axis line color (softer grey for small multiples)
+		VAR _ColorAxisLine = "#808080"
+		// Period label color
+		VAR _ColorPeriodLabel = "#AAAAAA"
+		VAR _SVGWidth = IF ( imageWidth > 0, imageWidth, 350 )
+		VAR _SVGHeight = IF ( imageHeight > 0, imageHeight, 220 )
+		VAR _HeaderHeight = 45
+		VAR _FooterHeight = 45
+		VAR _PinHeadWidthMultiplier = 3
+		VAR _DataLabelOffset = 5
+		VAR _FontFamily = "Segoe UI, sans-serif"
+		VAR _TitleFontSize = 18
+		VAR _PeriodLabelFontSize = 14
+		VAR _DataLabelFontSize = 16
+		VAR _MaxColumnWidth = _DataLabelFontSize * 4 / 3
+		VAR _LineWidth = 0.2
+		VAR _AxisLineWidth = 0.5
+		VAR _PlotHeight = _SVGHeight - _HeaderHeight - _FooterHeight
+		VAR _ColumnWidth = _MaxColumnWidth
+		VAR _SpaceBetweenColumns = _MaxColumnWidth * 2 / 3
+
+		// Relative variances are drawn as thin pins with a head, everything else as full columns
+		VAR _BarWidth = _ColumnWidth * IF ( _IsRelativeVariance, 0.2, 1 )
+		VAR _PinheadSize =
+		    _ColumnWidth * _PinHeadWidthMultiplier * IF ( _IsRelativeVariance, 0.2, 1 )
+		VAR _Range =
+		    SWITCH (
+		        TRUE (),
+		        _MaxValue < 0, ABS ( _MinValue ),
+		        _MinValue > 0, _MaxValue,
+		        ( _MaxValue - _MinValue )
+		    )
+		VAR _ZeroY =
+		    _HeaderHeight
+		        + ROUND (
+		            DIVIDE ( IF ( _MaxValue >= 0, _MaxValue, 0 ), _Range )
+		                * _PlotHeight,
+		            0
+		        )
+
+		//===============================================
+		// DATA MARKS (one rect + label per period)
+		//===============================================
+		VAR _DataMarks =
+		    CONCATENATEX (
+		        _TableDataWithRowNum,
+		        VAR _Value = [@Value]
+		        VAR _RowNum = [@rowNum]
+		        VAR _Period = [@Period]
+		        VAR _IsActual = [@IsActual]
+		        VAR _ColumnHeight =
+		            ROUND ( DIVIDE ( ABS ( _Value ), _Range ) * _PlotHeight, 1 )
+		        // Left edge of this period on the axis, and of its column (moved right in pin charts)
+		        VAR _XAxis =
+		            ( ( _RowNum - 1 ) * _ColumnWidth )
+		                + ( _SpaceBetweenColumns * ( _RowNum - 1 ) )
+		        VAR _XPosition =
+		            _XAxis
+		                + IF (
+		                    _IsRelativeVariance,
+		                    _SpaceBetweenColumns + _ColumnWidth * 0.5,
+		                    0
+		                )
+		        // Only the first, the middle and the last period get a label
+		        VAR _IsLabeledPeriod =
+		            _Period IN { _PeriodStart, _PeriodMiddle, _PeriodEnd }
+		                && _ShowPeriodLabels
+		        VAR _ColumnColorOutline =
+		            IF (
+		                _IsAbsoluteValues,
+		                _ColorBlack,
+		                IF ( _Value * businessImpact >= 0, _ColorGreen, _ColorRed )
+		            )
+		        VAR _ColumnColorFill =
+		            IF (
+		                _IsAbsoluteValues,
+		                IF ( _IsActual, _ColorBlack, _ColorWhite ),
+		                IF (
+		                    _IsRelativeVariance,
+		                    _ColumnColorOutline,
+		                    IF ( _IsActual, _ColumnColorOutline, _ColorWhite )
+		                )
+		            )
+		        VAR _PinheadColorFill =
+		            IF ( _IsActual, _ColorBlack, _ColorWhite )
+		        VAR _BarYPosition = _ZeroY + IF ( _Value >= 0, -_ColumnHeight, 0 )
+		        VAR _PeriodLineYPosition =
+		            _ZeroY
+		                + IF ( _Value >= 0, 0, _ColumnHeight + _DataLabelFontSize )
+		                + _DataLabelOffset * 2
+		        VAR _TextYPosition =
+		            _ZeroY
+		                + IF (
+		                    _Value >= 0,
+		                    -ABS ( _ColumnHeight ) - _DataLabelOffset
+		                        + IF ( _IsRelativeVariance, -5, -1 ),
+		                    ABS ( _ColumnHeight ) + _DataLabelOffset + _DataLabelFontSize
+		                        + IF ( _IsRelativeVariance, 2, 0 )
+		                )
+		        VAR _Baseline = IF ( _Value >= 0, "top", "bottom" )
+
+		        // Pinhead for relative variance mode
+		        VAR _PinheadRect =
+		            "<rect x='" & _XPosition & "' y='"
+		                & _BarYPosition + IF ( _Value >= 0, 0, _ColumnHeight )
+		                - _ColumnWidth / 3
+		                & "' width = '"
+		                & _PinheadSize
+		                & "' height = '"
+		                & _PinheadSize
+		                & "px' fill='"
+		                & _PinheadColorFill
+		                & "' stroke='"
+		                & _ColorBlack
+		                & "' opacity='1' style='outline: none;'></rect>"
+
+		        // Data column rectangle
+		        VAR _DataRect =
+		            "<rect x='"
+		                & _XPosition
+		                + _PinheadSize / 3
+		                & "' y='"
+		                & _BarYPosition
+		                & "' width = '"
+		                & _BarWidth
+		                & "' height = '"
+		                & _ColumnHeight
+		                & "px' fill='"
+		                & _ColumnColorFill
+		                & "' stroke='"
+		                & _ColumnColorOutline
+		                & "' opacity='1' style='outline: none;'></rect>"
+
+		        // Data label text
+		        VAR _DataLabelText =
+		            "<text x='"
+		                & IF (
+		                    _IsRelativeVariance,
+		                    _XPosition + _ColumnWidth / 2 - 6,
+		                    _XPosition + _ColumnWidth + 8
+		                )
+		                & "' y='"
+		                & _TextYPosition - 2
+		                & "' font-family='"
+		                & _FontFamily
+		                & "' font-size='"
+		                & _DataLabelFontSize - 1
+		                & "px' text-anchor='middle' alignment-baseline='"
+		                & _Baseline
+		                & "'   fill='"
+		                & _ColorBlack
+		                & "'>"
+		                & IF (
+		                    _IsAbsoluteValues,
+		                    FORMAT ( ROUND ( [@Value], 0 ), "#,0" ),
+		                    FORMAT ( ROUND ( [@Value], 0 ), "+#,0;-#,0;#,0" )
+		                )
+		                & "</text>"
+
+		        // Period vertical guide line
+		        VAR _PeriodVerticalLine =
+		            IF (
+		                _IsLabeledPeriod,
+		                "<line x1='" & _XAxis + _ColumnWidth * 1.5 & "' x2='"
+		                    & _XAxis + _ColumnWidth * 1.5
+		                    & "' y1='"
+		                    & _PeriodLineYPosition
+		                    + IF (
+		                        _IsRelativeVariance,
+		                        _ColumnWidth * _PinHeadWidthMultiplier / 2,
+		                        0
+		                    )
+		                    & "' y2='"
+		                    & _SVGHeight - _PeriodLabelFontSize - _DataLabelOffset * 2
+		                    & "' stroke='"
+		                    & _ColorBlack
+		                    & "' stroke-width='"
+		                    & _LineWidth
+		                    & "'></line>",
+		                ""
+		            )
+
+		        // Period label text
+		        VAR _PeriodLabel =
+		            IF (
+		                _IsLabeledPeriod,
+		                "<text x='" & _XAxis + _ColumnWidth * 1.5 & "' y='"
+		                    & _SVGHeight - _PeriodLabelFontSize - _DataLabelOffset
+		                    & "'  dx='-16' font-family='"
+		                    & _FontFamily
+		                    & "' font-size='"
+		                    & _PeriodLabelFontSize
+		                    & "px' dominant-baseline='hanging'  fill='"
+		                    & _ColorPeriodLabel
+		                    & "'>"
+		                    & _Period
+		                    & "</text>",
+		                ""
+		            )
+
+		        // Plan/actual divider line
+		        VAR _PLVerticalLine =
+		            IF (
+		                _Period = _PLPeriodStart,
+		                "<line x1='"
+		                    & _XAxis + _ColumnWidth - _SpaceBetweenColumns / 2
+		                    & "' x2='"
+		                    & _XAxis + _ColumnWidth - _SpaceBetweenColumns / 2
+		                    & "' y1='"
+		                    & _ZeroY - _DataLabelFontSize * 2
+		                    & "' y2='"
+		                    & _ZeroY + _DataLabelFontSize * 2
+		                    & "' stroke='"
+		                    & _ColorAxisLine
+		                    & "' stroke-width='"
+		                    & _AxisLineWidth
+		                    & "'></line>",
+		                ""
+		            )
+		        RETURN
+		            IF ( _IsRelativeVariance, _PinheadRect, "" ) & _DataRect
+		                & _DataLabelText
+		                & _PeriodVerticalLine
+		                & _PeriodLabel
+		                & _PLVerticalLine
+		    )
+
+		//===============================================
+		// SVG ASSEMBLY
+		//===============================================
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='"
+		        & _SVGWidth
+		        & "' height='"
+		        & _SVGHeight
+		        & "'>"
+		VAR _SVG_Close = "</svg>"
+		VAR _TitleFontWeight =
+		    IF ( _IsSelectAll, " font-weight='bold'", "" )
+		VAR _TextTitle =
+		    "<text x='10' y='10' font-size='" & _TitleFontSize
+		        & "px' font-family='"
+		        & _FontFamily
+		        & "' dominant-baseline='middle' text-anchor='start' fill='"
+		        & _ColorBlack
+		        & "'"
+		        & _TitleFontWeight
+		        & ">"
+		        & SUBSTITUTE ( SUBSTITUTE ( _TitleText, "&", "&amp;" ), "<", "&lt;" )
+		        & "</text>"
+		VAR _AxisXLine =
+		    "<line x1='0' x2='" & _SVGWidth & "' y1='" & _ZeroY
+		        & "' y2='"
+		        & _ZeroY
+		        & "' stroke='"
+		        & _ColorAxisLine
+		        & "' stroke-width='"
+		        & _AxisLineWidth
+		        & "'></line>"
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+		VAR _SVG =
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _TextTitle
+		        & _DataMarks
+		        & _AxisXLine
+		        & _SVG_Close
+		RETURN
+		    IF (
+		        _IsSelectAll && NOT _HasOwnData,
+		        BLANK (),
+		        _SVG
+		    )
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a stacked column (SVG image, one period per call) that shows how much each category, e.g. product group, contributes to the total of the period. Labels show the values in thousands, with one decimal.
+/// @param {anyref} valueMeasure
+/// usage example: [Sales by Product Group] (measure that returns sales for product group)
+/// @param {anyref} categoryColumn
+/// usage example: 'Product Group'[Product Group] (column containing product group values)
+/// @param {anyref} categoryDisconnectedColumn
+/// usage example: 'Product Group (disconnected)'[Product Group] (disconnected slicer column)
+/// @param {anyref} periodColumn
+/// usage example: 'Date'[Start of Month] (period column used for axis/label)
+/// @param {int64} imageWidth
+/// usage example: 0 (default width 60px; use >0 for custom width in px)
+/// @param {int64} imageHeight
+/// usage example: 0 (default height 320px; use >0 for custom height in px)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.ColumnChart.Stacked' =
+		(
+		    // measure that returns sales for product group: [Sales by Product Group]
+		    valueMeasure: ANYREF EXPR,
+		    // column containing product group values: 'Product Group'[Product Group]
+		    categoryColumn: ANYREF EXPR,
+		    // disconnected slicer column: 'Product Group (disconnected)'[Product Group]
+		    categoryDisconnectedColumn: ANYREF EXPR,
+		    // period column used for axis/label: 'Date'[Start of Month]
+		    periodColumn: ANYREF EXPR,
+		    // image width, 0 = default 60px: 0
+		    imageWidth: INT64 VAL,
+		    // image height, 0 = default 320px: 0
+		    imageHeight: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function draws a compact stacked column SVG that visualizes contributions
+		// of product groups (top N + Other) inside a single period column.
+		//
+		// This function generates:
+		// - Stacked column segments: four shades of grey, and blue-grey for the highlighted group at the bottom
+		// - Segments for the 3 largest groups (fixed number, _Limit) and an "Other" segment for the remaining ones
+		// - Highlight of the group selected in the disconnected slicer; the largest group when none is selected
+		//   or the selected one is not among the groups shown
+		// - Value labels inside segments, in thousands (adaptive font size based on segment height)
+		// - Group name labels on first period column only
+		// - Total value label (bold), in thousands, positioned above the column
+		// - Period label (month abbreviation) below the column
+		// - Scales heights using ALLSELECTED across periods for consistent sizing
+		//=================================================================================================
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// Color palette for ranked segments (Idx 0 is the highlighted group)
+		VAR _GreyTable =
+		    DATATABLE (
+		        "@Idx", INTEGER,
+		        "@Color", STRING,
+		        "@ColorText", STRING,
+		        {
+		            { 0, "#666688", "#FFFFFF" },
+		            { 1, "#606060", "#FFFFFF" },
+		            { 2, "#808080", "#FFFFFF" },
+		            { 3, "#A0A0A0", "#FFFFFF" },
+		            { 4, "#C0C0C0", "#333333" }
+		        }
+		    )
+
+		//===============================================
+		// Context & period helpers
+		//===============================================
+		// Disconnected slicer selection used to force a highlight color
+		VAR _SelectedGroup =
+		    SELECTEDVALUE ( categoryDisconnectedColumn )
+
+		// Flag: is there a selected group in the disconnected slicer
+		VAR _HasSelectedGroup = NOT ISBLANK ( _SelectedGroup )
+
+		// First period in the current selection (used for group labels)
+		VAR _FirstPeriod =
+		    MINX (
+		        ALLSELECTED ( periodColumn ),
+		        periodColumn
+		    )
+
+		// Only show group labels for the first period to reduce clutter
+		VAR _IsFirstPeriod =
+		    ISINSCOPE ( periodColumn )
+		        && SELECTEDVALUE ( periodColumn ) = _FirstPeriod
+
+		// Period label (short month) placed under the column
+		VAR _PeriodLabel =
+		    FORMAT ( SELECTEDVALUE ( periodColumn ), "mmm" )
+
+		//===============================================
+		// Product group totals
+		//===============================================
+		// Base table: totals for ranking + current period values for stacking
+		VAR _ProductGroupTotals =
+		    SUMMARIZECOLUMNS (
+		        categoryColumn,
+		        "@TotalSales",
+		            CALCULATE (
+		                valueMeasure,
+		                REMOVEFILTERS ( periodColumn )
+		            ),
+		        "@ThisPeriodSales", valueMeasure
+		    )
+
+		// Max period total used for scaling bar height across ALLSELECTED periods
+		VAR _MaxValue =
+		    VAR _Months = ALLSELECTED ( periodColumn )
+		    RETURN
+		        MAXX (
+		            _Months,
+		            CALCULATE ( valueMeasure )
+		        )
+
+		// Total for the current period (sum of all product groups)
+		VAR _TotalValue =
+		    SUMX ( _ProductGroupTotals, [@ThisPeriodSales] )
+
+		//===============================================
+		// SVG layout constants
+		//===============================================
+		// Typography
+		VAR _FontSizePt = 12
+		VAR _Em = _FontSizePt * 4 / 3
+
+		// SVG dimensions (defaults for compact matrix cells)
+		VAR _SVGHeight = IF ( imageHeight > 0, imageHeight, 320 )
+		VAR _SVGWidth = IF ( imageWidth > 0, imageWidth, 60 )
+
+		// Layout bands: header (value), body (bar), footer (period)
+		VAR _HeaderHeight = _Em * 1.2
+		VAR _FooterHeight = _Em * 1.2
+		VAR _SVG_Body = _SVGHeight - _HeaderHeight - _FooterHeight
+
+		// Column geometry
+		VAR _ColumnWidth = ROUND ( _SVGWidth * 2 / 3, 0 )
+		VAR _X = 1
+
+		// Total bar height for the period (scaled by max period total)
+		VAR _BarHeight =
+		    MAX (
+		        0,
+		        MIN (
+		            _SVG_Body,
+		            INT ( DIVIDE ( _TotalValue, _MaxValue ) * _SVG_Body )
+		        )
+		    )
+
+		// Vertical positions for the full stacked bar
+		VAR _BarBottom = _HeaderHeight + _SVG_Body
+		VAR _BarTop = _BarBottom - _BarHeight
+
+		// Flag to suppress rendering when there is no usable data
+		VAR _HasData = _TotalValue <> 0 && _MaxValue <> 0 && _BarHeight > 0
+
+		//===============================================
+		// Ranking and "Other" bucket
+		//===============================================
+		// Rank product groups by total sales (used for Top-N + Other)
+		VAR _RankedBase =
+		    ADDCOLUMNS (
+		        _ProductGroupTotals,
+		        "@Rank", RANKX ( _ProductGroupTotals, [@TotalSales], , DESC, DENSE )
+		    )
+
+		// Number of product groups to show explicitly (others aggregated)
+		VAR _Limit = 3
+
+		// Top-N groups + an "Other" row for the remainder
+		VAR _RankedWithOther =
+		    UNION (
+		        SELECTCOLUMNS (
+		            FILTER ( _RankedBase, [@Rank] <= _Limit ),
+		            "@ProductGroup", categoryColumn,
+		            "@Sales", [@ThisPeriodSales],
+		            "@Rank", [@Rank]
+		        ),
+		        SELECTCOLUMNS (
+		            ROW (
+		                "@ProductGroup", "Other",
+		                "@Sales",
+		                    SUMX (
+		                        FILTER ( _RankedBase, [@Rank] > _Limit ),
+		                        [@ThisPeriodSales]
+		                    )
+		            ),
+		            "@ProductGroup", [@ProductGroup],
+		            "@Sales", [@Sales],
+		            "@Rank", _Limit + 1
+		        )
+		    )
+
+		// Default highlight is the largest group (lowest rank)
+		VAR _LargestGroup =
+		    MAXX (
+		        TOPN ( 1, _RankedWithOther, [@Rank], ASC ),
+		        [@ProductGroup]
+		    )
+
+		// Highlight selected group when present, otherwise use largest group
+		VAR _HighlightGroup =
+		    IF (
+		        _HasSelectedGroup
+		            && CONTAINS (
+		                _RankedWithOther,
+		                [@ProductGroup],
+		                _SelectedGroup
+		            ),
+		        _SelectedGroup,
+		        _LargestGroup
+		    )
+
+		// Assign index 0 to highlighted group for consistent color emphasis
+		VAR _RankedWithOther_Indexed =
+		    ADDCOLUMNS (
+		        _RankedWithOther,
+		        "@Idx", IF ( [@ProductGroup] = _HighlightGroup, 0, [@Rank] ),
+		        "@RawHeight", INT ( DIVIDE ( [@Sales], _TotalValue ) * _BarHeight )
+		    )
+
+		// The last segment absorbs rounding differences
+		VAR _LastIdx = MAXX ( _RankedWithOther_Indexed, [@Idx] )
+
+		//===============================================
+		// SVG BUILD
+		//===============================================
+		// Build one SVG rect + label per segment
+		VAR _GeneratedTable =
+		    GENERATE (
+		        _RankedWithOther_Indexed,
+		        VAR _Idx = [@Idx]
+		        VAR _Sales = [@Sales]
+		        VAR _Group = [@ProductGroup]
+
+		        // Segment colors
+		        VAR _Color =
+		            MAXX ( FILTER ( _GreyTable, [@Idx] = _Idx ), [@Color] )
+
+		        // Text color for the segment
+		        VAR _ColorText =
+		            MAXX ( FILTER ( _GreyTable, [@Idx] = _Idx ), [@ColorText] )
+
+		        // Height already allocated below this segment
+		        VAR _OffsetBelowPx =
+		            SUMX (
+		                FILTER ( _RankedWithOther_Indexed, [@Idx] < _Idx ),
+		                [@RawHeight]
+		            )
+
+		        // Height of this segment (in pixels)
+		        VAR _HeightPx =
+		            IF (
+		                _Idx = _LastIdx,
+		                _BarHeight - _OffsetBelowPx,
+		                [@RawHeight]
+		            )
+
+		        // Y position for this segment
+		        VAR _Y = _BarBottom - _OffsetBelowPx - _HeightPx
+
+		        // Adaptive font size for small segments
+		        VAR _FontSize =
+		            IF ( _HeightPx >= 10, MIN ( _HeightPx - 1, 12 ), 0 )
+
+		        // Escape group label for safe SVG
+		        VAR _GroupEscaped =
+		            SUBSTITUTE (
+		                SUBSTITUTE (
+		                    SUBSTITUTE (
+		                        SUBSTITUTE (
+		                            SUBSTITUTE ( _Group, "&", "&amp;" ),
+		                            "<",
+		                            "&lt;"
+		                        ),
+		                        ">",
+		                        "&gt;"
+		                    ),
+		                    """",
+		                    "&quot;"
+		                ),
+		                "'",
+		                "&apos;"
+		            )
+		        RETURN
+		            ROW (
+		                "RectSVG",
+		                    IF (
+		                        _HeightPx <= 0,
+		                        "",
+		                        "<rect x='" & _X & "' y='" & _Y & "' width='" & _ColumnWidth
+		                            & "' height='"
+		                            & _HeightPx
+		                            & "' fill='"
+		                            & _Color
+		                            & "' stroke='white' />"
+		                    ),
+		                "TextSVG",
+		                    IF (
+		                        _HeightPx <= 0,
+		                        "",
+		                        IF (
+		                            _IsFirstPeriod,
+		                            "<text text-anchor='left' x='5' y='" & _Y + _FontSize * 0.8
+		                                & "' font-size='"
+		                                & _FontSize * 0.7
+		                                & "'>"
+		                                & _GroupEscaped
+		                                & "</text>",
+		                            ""
+		                        )
+		                            & "<text text-anchor='middle' x='"
+		                            & _ColumnWidth / 2
+		                            & "' y='"
+		                            & _Y + _HeightPx / 2
+		                            & "' fill='"
+		                            & _ColorText
+		                            & "' font-size='"
+		                            & _FontSize
+		                            & "'>"
+		                            & FORMAT ( _Sales / 1E3, "#,0.0" )
+		                            & "</text>"
+		                    )
+		            )
+		    )
+
+		// Assemble SVG fragments in rank order
+		VAR _Rects =
+		    CONCATENATEX ( _GeneratedTable, [RectSVG], "", [@Idx], ASC )
+		VAR _Texts =
+		    CONCATENATEX ( _GeneratedTable, [TextSVG], "", [@Idx], ASC )
+		VAR _ProductRects = IF ( NOT _HasData, "", _Rects & _Texts )
+
+		// SVG text styling (match other UDFs)
+		VAR _SVG_Style =
+		    "<style>text{font-family:'Segoe UI', sans-serif;}</style>"
+
+		//===============================================
+		// Final SVG
+		//===============================================
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' height='"
+		        & _SVGHeight
+		        & "' width='"
+		        & _SVGWidth
+		        & "'>"
+		VAR _SVG_Close = "</svg>"
+
+		// Final SVG: stacked bar + total label + period label
+		VAR _SVG =
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _ProductRects
+		        & "<text text-anchor='middle' x='"
+		        & _ColumnWidth / 2
+		        & "' y='"
+		        & _BarTop - _Em * 0.3
+		        & "' font-size='16' font-weight='bold'>"
+		        & FORMAT ( _TotalValue / 1E3, "#,0.0" )
+		        & "</text>"
+		        & "<text text-anchor='middle' x='"
+		        & _ColumnWidth / 2
+		        & "' y='"
+		        & _HeaderHeight + _SVG_Body + _Em * 0.8
+		        & "'>"
+		        & _PeriodLabel
+		        & "</text>"
+		        & _SVG_Style
+		        & _SVG_Close
+		RETURN
+		    _SVG
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates one period of a monthly waterfall chart (SVG image): actual or forecast column against the previous year, the cumulated variance as a waterfall, and relative-variance pins. Each call returns the picture of one month; in a matrix with one month per column the pictures join up into one chart.
+/// Use monthNumber = 0 for the annual PY column in front of the first month, 1–12 for the months, and 13 for the annual AC column behind the last month. Months and annual columns share one scale: with 2 or 3 tiers the higher of scaleMax and both annual totals sets it. The label of an annual column shows three significant digits for small numbers (45.7) and never rounds away whole units (4224).
+/// tierCount chooses what is drawn: 3 = columns, waterfall and relative variance; 2 = columns and waterfall; 1 = columns with variance bars; 0 = responsive.
+/// Optional IBCS scaling band: with scalingBandValue, a light blue band from the axis up to that value is drawn behind the columns. Give the same value to a neighboring chart with another scale, and the different band heights show how the scales differ.
+/// @param {string} scenario
+/// usage example: "AC" or "FC" (scenario of the monthly column: actual is solid, forecast is hatched)
+/// @param {int64} monthNumber
+/// usage example: 5 (month number 1–12; 0 draws the annual PY column and 13 the annual AC column)
+/// @param {scalar} valuePY
+/// usage example: [PY] (previous-year value of the month)
+/// @param {scalar} valueACFC
+/// usage example: [AC] or [FC] (actual or forecast value of the month)
+/// @param {scalar} deltaPYCumulative
+/// usage example: [ΔPY Earlier Months] (sum of the monthly variances to PY of all earlier months; the waterfall bar of this month starts there)
+/// @param {scalar} totalPY
+/// usage example: CALCULATE ( [PY], ALLSELECTED ( 'Date'[Month] ) ) (previous-year total of all months)
+/// @param {scalar} totalAC
+/// usage example: CALCULATE ( [AC], ALLSELECTED ( 'Date'[Month] ) ) (actual total of all months)
+/// @param {scalar} totalFC
+/// usage example: CALCULATE ( [FC], ALLSELECTED ( 'Date'[Month] ) ) (forecast total of all months; 0 when there is no forecast)
+/// @param {scalar} scaleMax
+/// usage example: MAX ( MAXX ( ALLSELECTED ( 'Date'[Month] ), MAX ( [PY], [AC] + [FC] ) ), MAX ( [PY Total], [AC Total] + [FC Total] ) ) (highest value the scale must hold; with 2 or 3 tiers the function raises it to the higher annual total by itself, so the highest monthly value is enough; pass a higher value to share the scale with another chart)
+/// @param {int64} imageHeight
+/// usage example: 0 (default height 620px; use >0 for custom height in px)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @param {int64} tierCount
+/// usage example: 3 (3 = all tiers, 2 = columns and waterfall, 1 = columns and variance bars, 0 = responsive: the picture of a month switches between the three by its displayed height, the annual columns keep the 3-tier layout)
+/// @param {scalar} scalingBandValue
+/// usage example: [Highest Monthly Value] (optional: top of the IBCS scaling band, in the same units as the monthly values; the same value goes to the neighboring chart; omitted or BLANK() draws no band)
+/// @param {scalar} highlightColor
+/// usage example: IF ( [Is Selected Year], "#FFF4BF" ) (optional: background color behind the whole picture of the period, a month or an annual column, for example to mark the period chosen in a slicer; omitted, BLANK() or "" draws no background)
+/// @returns SVG image (data:image/svg+xml URI) of one month, or of an annual column for month 0 and 13
+function 'PowerofBI.IBCS.ColumnChart.WithWaterfall' =
+		(
+		    // scenario of the monthly column: "AC" (actual, solid) or "FC" (forecast, hatched)
+		    scenario: STRING VAL,
+		    // month number 1 to 12, 0 for the annual PY column or 13 for the annual AC column: 5
+		    monthNumber: INT64 VAL,
+		    // previous-year value of the month: [PY]
+		    valuePY: SCALAR VAL,
+		    // actual or forecast value of the month: [AC] or [FC]
+		    valueACFC: SCALAR VAL,
+		    // sum of the monthly variances to PY of all earlier months (start of this month's waterfall bar): [ΔPY Earlier Months]
+		    deltaPYCumulative: SCALAR VAL,
+		    // previous-year total of all months: [PY Total]
+		    totalPY: SCALAR VAL,
+		    // actual total of all months: [AC Total]
+		    totalAC: SCALAR VAL,
+		    // forecast total of all months, 0 when there is no forecast: [FC Total]
+		    totalFC: SCALAR VAL,
+		    // highest value the scale must hold; with 2 or 3 tiers the function raises it to the higher annual
+		    // total by itself, so the highest monthly value is enough: [Highest Value]
+		    scaleMax: SCALAR VAL,
+		    // image height in pixels, 0 = default 620px: 0
+		    imageHeight: INT64 VAL,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL,
+		    // tiers to draw: 3 (all), 2 (columns and waterfall), 1 (columns and variance bars) or 0 (responsive): 3
+		    tierCount: INT64 VAL,
+		    // optional, top of the IBCS scaling band in the units of the monthly values;
+		    // omitted or BLANK() = no band: [Highest Monthly Value]
+		    scalingBandValue: SCALAR VAL = BLANK (),
+		    // optional, background color behind the whole picture of the period (a month or an annual column);
+		    // omitted, BLANK() or "" = no background: "#FFF4BF"
+		    highlightColor: SCALAR VAL = BLANK ()
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function draws one period of a monthly waterfall. Use it in a matrix or table with one month
+		// per column: every call returns the picture of one month, and the pictures join up into one chart.
+		// Month 0 and month 13 return the annual columns in front of the first and behind the last month.
+		//
+		// Tier modes (tierCount):
+		// - 3: all tiers: 30% relative variance + 70% columns/waterfall
+		// - 2: columns + waterfall: 100% of height, no relative variance
+		// - 1: columns + variance bars only: 100% of height, no waterfall or relative variance
+		// - 0: responsive: drawn at 3-tier proportions; CSS media queries switch to 2 tiers and to 1 tier
+		//   when the picture is shown lower than 350px and 280px
+		//
+		// This function generates:
+		// - months 1 to 12: everything ColumnChart.WaterfallMonthlyPinsUnder draws (columns, data labels,
+		//   waterfall bars with grey connector lines, relative-variance pins, optional scaling band and highlight)
+		// - a connector line that enters the picture from the previous month (2 and 3 tiers)
+		// - month 0 and month 13: the annual PY and AC columns of ColumnChart.WaterfallTotal
+		//
+		// The layout numbers below (font size 16pt, widths in em, 30% tier, paddings, default height 620px)
+		// are repeated in ColumnChart.WaterfallMonthlyPinsUnder and ColumnChart.WaterfallTotal.
+		// Change them in all three functions together, or the pictures no longer join up.
+		//=================================================================================================
+		// SCALE: one scale for the months and the annual columns
+		//=================================================================================================
+		// The responsive mode (0) is drawn with the 3-tier layout
+		VAR _EffectiveTiers = IF ( tierCount = 0, 3, tierCount )
+
+		// Value that fills the height of the column area. With a waterfall (2 or 3 tiers) both annual totals must
+		// fit, so the higher of scaleMax and the totals counts. The monthly picture works out the same number
+		// from the same arguments, and the annual columns get it from here
+		VAR _WaterfallMax = MAX ( totalPY, totalAC + totalFC )
+		VAR _ScaleDriver = IF ( _EffectiveTiers >= 2, MAX ( scaleMax, _WaterfallMax ), scaleMax )
+
+		//=================================================================================================
+		// ANNUAL COLUMNS: month 0 (PY) and month 13 (AC)
+		//=================================================================================================
+		VAR _IsPYTotal = monthNumber = 0
+		VAR _IsACTotal = monthNumber = 13
+		VAR _IsAnnualTotal = _IsPYTotal || _IsACTotal
+
+		// Value of the annual column. The last column includes the forecast total, like the end of the waterfall
+		VAR _AnnualValue = IF ( _IsPYTotal, totalPY, IF ( totalFC = 0, totalAC, totalAC + totalFC ) )
+
+		// Data label of the annual column: three significant digits for small numbers (45.7, 4.22),
+		// but whole units are never rounded away (4224 stays 4224)
+		VAR _AnnualLabel =
+		    VAR _Precision = IF ( _AnnualValue = 0, 0, MAX ( 0, 2 - INT ( LOG10 ( ABS ( _AnnualValue ) ) ) ) )
+		    VAR _Rounded = IF ( _AnnualValue = 0, 0, ROUND ( _AnnualValue, _Precision ) )
+		    VAR _Format = IF ( _Precision > 0, "0." & REPT ( "0", _Precision ), "0" )
+		    RETURN
+		        FORMAT ( _Rounded, _Format )
+
+		// Picture of the annual column
+		VAR _SVG_Annual =
+		    IF (
+		        _IsAnnualTotal,
+		        PowerofBI.IBCS.ColumnChart.WaterfallTotal (
+		            IF ( _IsPYTotal, "PY", "AC" ),
+		            _AnnualValue,
+		            _ScaleDriver, // the scale of the months
+		            _AnnualLabel,
+		            imageHeight,
+		            scalingBandValue, // the band runs behind the annual columns too, so it crosses the whole chart
+		            tierCount, // same room for the columns as in the months
+		            highlightColor // marks this period, as in the months
+		        )
+		    )
+
+		//=================================================================================================
+		// MONTHLY COLUMNS: months 1 to 12
+		//=================================================================================================
+		// Picture of the month. It is only evaluated for months 1 to 12
+		VAR _SVG_Monthly =
+		    PowerofBI.IBCS.ColumnChart.WaterfallMonthlyPinsUnder (
+		        scenario,
+		        monthNumber,
+		        valuePY,
+		        valueACFC,
+		        deltaPYCumulative,
+		        totalPY,
+		        totalAC,
+		        totalFC,
+		        scaleMax,
+		        imageHeight,
+		        businessImpact,
+		        tierCount,
+		        scalingBandValue,
+		        highlightColor // marks this period, for example the year chosen in a slicer
+		    )
+
+		// Layout of the monthly picture, repeated here to find the height of the incoming connector line
+		VAR _SVG_Height = IF ( imageHeight = 0, 620, imageHeight )
+		VAR _FontSizePt = 16
+		VAR _Em = _FontSizePt * 4 / 3
+		VAR _SVG_Width = _Em * 4
+		VAR _ColumnWidth = _Em * 2
+		VAR _ColumnsLeftOffset = ( _SVG_Width - _ColumnWidth ) / 2
+		VAR _RelTierH = IF ( _EffectiveTiers >= 3, _SVG_Height * 0.30, 0 )
+		VAR _BottomPad = _Em * 1.5
+		VAR _LabelSpace = 3 * _Em
+		VAR _ColumnAvailableH = _SVG_Height - _RelTierH - _BottomPad - _LabelSpace
+
+		// Data units per pixel of the monthly picture, on the shared scale
+		VAR _SVG_Scale = DIVIDE ( _ScaleDriver, _ColumnAvailableH )
+		VAR _AxisY = _SVG_Height - _BottomPad
+
+		// The waterfall bar of this month starts where the earlier months ended
+		VAR _StartValue = totalPY + COALESCE ( deltaPYCumulative, 0 )
+		VAR _IncomingY = _AxisY - DIVIDE ( _StartValue, _SVG_Scale )
+
+		// Connector line color, the same as in the monthly picture
+		VAR _ColorLightGrey = "#A6A6A6"
+
+		// Grey line from the left edge of the picture to the waterfall bar, at the level reached so far
+		VAR _SVG_IncomingConnector =
+		    "<line x1='0' x2='" & _ColumnsLeftOffset & "' y1='" & _IncomingY & "' y2='" & _IncomingY
+		        & "' stroke='" & _ColorLightGrey & "' stroke-width='0.8' />"
+
+		// With 2 or 3 tiers the line is put in front of the closing tag of the monthly picture.
+		// This relies on the monthly picture having exactly one </svg> in these modes; with 1 tier and in
+		// the responsive mode (0) there is no waterfall to connect, so the picture is returned as it is.
+		VAR _SVG_MonthlyConnected =
+		    IF (
+		        _EffectiveTiers < 2 || tierCount = 0,
+		        _SVG_Monthly,
+		        SUBSTITUTE ( _SVG_Monthly, "</svg>", _SVG_IncomingConnector & "</svg>", 1 )
+		    )
+		RETURN
+		    IF ( _IsAnnualTotal, _SVG_Annual, _SVG_MonthlyConnected )
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates one month of a monthly waterfall chart (SVG image): actual or forecast column against the previous year, the cumulated variance as a waterfall, and relative-variance pins. Building block of ColumnChart.WithWaterfall, which adds the connector lines between the months and the annual columns: call that function in reports.
+/// Layout: 30% of the image height for relative-variance pins (clamped to -100..+100, outlier triangles beyond); 70% for columns and waterfall, scaled proportionally. tierCount controls which tiers are shown and how the remaining tiers scale.
+/// When tierCount = 1, colored variance bars between the AC/FC and PY columns show the absolute difference (similar to ColumnChart.WithAbsoluteVariance).
+/// Optional IBCS scaling band: with scalingBandValue, a light blue band from the axis up to that value is drawn behind the columns. Give the same value to a neighboring chart with another scale, and the different band heights show how the scales differ.
+/// @param {string} scenario
+/// usage example: "AC" or "FC" (scenario of the monthly column: actual is solid, forecast is hatched)
+/// @param {int64} monthNumber
+/// usage example: 5 (month number 1–12, used for the label under the column)
+/// @param {scalar} valuePY
+/// usage example: [PY] (previous-year value of the month)
+/// @param {scalar} valueACFC
+/// usage example: [AC] or [FC] (actual or forecast value of the month)
+/// @param {scalar} deltaPYCumulative
+/// usage example: [ΔPY Earlier Months] (sum of the monthly variances to PY of all earlier months; the waterfall bar of this month starts there)
+/// @param {scalar} totalPY
+/// usage example: CALCULATE ( [PY], ALLSELECTED ( 'Date'[Month] ) ) (previous-year total of all months)
+/// @param {scalar} totalAC
+/// usage example: CALCULATE ( [AC], ALLSELECTED ( 'Date'[Month] ) ) (actual total of all months)
+/// @param {scalar} totalFC
+/// usage example: CALCULATE ( [FC], ALLSELECTED ( 'Date'[Month] ) ) (forecast total of all months; 0 when there is no forecast)
+/// @param {scalar} scaleMax
+/// usage example: MAXX ( ALLSELECTED ( 'Date'[Month] ), MAX ( [PY], [AC] ) ) (highest monthly value of all months, for a scale shared by all columns)
+/// @param {int64} imageHeight
+/// usage example: 0 (default height 620px; use >0 for custom height in px)
+/// @param {int64} businessImpact
+/// usage example: 1 (business impact of variance > 0: 1 = positive e.g. sales, -1 = negative e.g. cost; inverts color only, not bar position)
+/// @param {int64} tierCount
+/// usage example: 3 (3 = all tiers, 2 = columns and waterfall, 1 = columns and variance bars, 0 = responsive: the picture switches between the three by its displayed height)
+/// @param {scalar} scalingBandValue
+/// usage example: [Highest Monthly Value] (optional: top of the IBCS scaling band, in the same units as the monthly values; the same value goes to the neighboring chart; omitted or BLANK() draws no band)
+/// @param {scalar} highlightColor
+/// usage example: IF ( [Is Selected Year], "#FFF4BF" ) (optional: background color behind the whole picture of this period, for example to mark the period chosen in a slicer; omitted, BLANK() or "" draws no background)
+/// @returns SVG image (data:image/svg+xml URI) of one month of the waterfall
+function 'PowerofBI.IBCS.ColumnChart.WaterfallMonthlyPinsUnder' =
+		(
+		    // scenario of the monthly column: "AC" (actual, solid) or "FC" (forecast, hatched)
+		    scenario: STRING VAL,
+		    // month number 1 to 12, for the label under the column: 5
+		    monthNumber: INT64 VAL,
+		    // previous-year value of the month: [PY]
+		    valuePY: SCALAR VAL,
+		    // actual or forecast value of the month: [AC] or [FC]
+		    valueACFC: SCALAR VAL,
+		    // sum of the monthly variances to PY of all earlier months (start of this month's waterfall bar): [ΔPY Earlier Months]
+		    deltaPYCumulative: SCALAR VAL,
+		    // previous-year total of all months: [PY Total]
+		    totalPY: SCALAR VAL,
+		    // actual total of all months: [AC Total]
+		    totalAC: SCALAR VAL,
+		    // forecast total of all months, 0 when there is no forecast: [FC Total]
+		    totalFC: SCALAR VAL,
+		    // highest monthly value of all months, for a scale shared by all columns: [Highest Monthly Value]
+		    scaleMax: SCALAR VAL,
+		    // image height in pixels, 0 = default 620px: 0
+		    imageHeight: INT64 VAL,
+		    // business impact of variance > 0: 1 (positive, sales) or -1 (negative, cost)
+		    businessImpact: INT64 VAL,
+		    // tiers to draw: 3 (all), 2 (columns and waterfall), 1 (columns and variance bars) or 0 (responsive): 3
+		    tierCount: INT64 VAL,
+		    // optional, top of the IBCS scaling band in the units of the monthly values;
+		    // omitted or BLANK() = no band: [Highest Monthly Value]
+		    scalingBandValue: SCALAR VAL = BLANK (),
+		    // optional, background color behind the whole picture of this period;
+		    // omitted, BLANK() or "" = no background: "#FFF4BF"
+		    highlightColor: SCALAR VAL = BLANK ()
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function composes a multi-tier IBCS visual: monthly columns, an absolute-variance waterfall,
+		// and relative-variance pins.
+		//
+		// Tier modes (tierCount):
+		// - 3: all tiers — 30% relative variance + 70% columns/waterfall
+		// - 2: columns + waterfall — 100% of height, no relative variance
+		// - 1: columns + variance bars only — 100% of height, no waterfall or relative variance
+		// - 0: responsive auto — draws at 3-tier proportions, CSS media queries
+		//   switch inner SVG viewports at 350px and 280px thresholds
+		//
+		// The layout numbers below (font size 16pt, widths in em, 30% tier, paddings, default height 620px)
+		// are repeated in ColumnChart.WithWaterfall and ColumnChart.WaterfallTotal.
+		// Change them in all three functions together, or the pictures no longer join up.
+		//
+		// This function generates:
+		// - X-axis line with month letter labels (J, F, M, etc.)
+		// - Monthly columns: AC (solid black) or FC (hatched) with PY (grey) reference bars
+		// - Value labels above each monthly column
+		// - Waterfall bars for monthly ΔPY: green (positive) or red (negative), hatched for FC
+		// - Cumulative connector lines between waterfall bars
+		// - Relative variance axis (grey baseline)
+		// - Monthly variance pins with black/hatched pin heads (clamped ±100)
+		// - Outlier triangles when ΔPY% exceeds ±100 range
+		// - Built but outside the visible picture (x = 86 or more; the picture is 85.3px wide): PY and AC+FC
+		//   reference lines, year-total variance marker with label, ΔPY% axis label, year-total relative variance pin
+		// - businessImpact parameter: -1 inverts color semantics (cost KPIs)
+		// - Variance bars in tier-1 mode: colored bars between AC/FC and PY columns
+		// - Optional IBCS scaling band (scalingBandValue): light blue area behind the columns, from the
+		//   axis up to the given value, with a thin darker line on top; shown in every tier mode
+		// - Optional highlight (highlightColor): background in the given color behind the whole picture,
+		//   for example to mark the period chosen in a slicer; shown in every tier mode
+		//=================================================================================================
+
+		//===============================================
+		// PARAM BINDINGS (no external refs)
+		//===============================================
+		VAR _Type = scenario
+		VAR _Month = monthNumber
+		VAR _ValuePY = valuePY
+		VAR _ValueACFC = valueACFC
+		VAR _DeltaPYCumulative = deltaPYCumulative
+		VAR _PY_Value = totalPY
+		VAR _AC_Value = totalAC
+		VAR _FC_Value = totalFC
+		VAR _MaxValue = scaleMax
+		VAR _SVG_Height = IF ( imageHeight = 0, 620, imageHeight )
+		VAR _TierCount = tierCount
+		VAR _ScalingBandValue = scalingBandValue
+		VAR _HighlightColor = highlightColor
+
+		// Derived values
+		VAR _DeltaPY = _ValueACFC - _ValuePY
+		VAR _DeltaPYPct = ROUND ( DIVIDE ( _ValueACFC - _ValuePY, _ValuePY ) * 100, 0 )
+
+		//===============================================
+		// TYPOGRAPHY AND COLUMN WIDTHS
+		//===============================================
+		VAR _OutlineStrokeWidth = 1
+		VAR _ReferenceLineWidth = 0.8
+		VAR _FontSizePt = 16
+		VAR _Em = _FontSizePt * 4 / 3
+		VAR _CategoryWidth = _Em * 3
+		VAR _ColumnWidth = _CategoryWidth * 2 / 3
+		VAR _CategoryWidthYear = _Em * 4
+		VAR _ColumnWidthYear = _CategoryWidthYear * 2 / 3
+		VAR _SVG_Width = _CategoryWidthYear
+		VAR _ColumnsLeftOffset = ( _SVG_Width - _ColumnWidth ) / 2
+		VAR _TotalCategoryPosition = _ColumnsLeftOffset + _CategoryWidthYear + 12 * _CategoryWidth
+		VAR _PinWidth = _Em * 0.3
+		VAR _PinHeadWidth = _Em * 0.7
+		VAR _RelativeAxisLineWidth = _Em * 0.3
+		VAR _BaseColumnShift = - _Em * 0.3
+
+		//===============================================
+		// TIER LAYOUT
+		//===============================================
+		VAR _EffectiveTiers = IF ( _TierCount = 0, 3, _TierCount )
+		VAR _RelTierH = IF ( _EffectiveTiers >= 3, _SVG_Height * 0.30, 0 )
+		VAR _RelAxisY = _RelTierH / 2
+		VAR _RelPinMax = 100
+		VAR _RelLabelMargin = _Em * 1.5
+		VAR _RelScale = IF ( _RelTierH > 0, ( _RelTierH / 2 - _RelLabelMargin ) / _RelPinMax, 0 )
+		VAR _SVG_Bottom_Pad = _Em * 1.5
+		VAR _AxisY = _SVG_Height - _SVG_Bottom_Pad
+		VAR _LabelSpace = 3 * _Em
+		VAR _ColAvailableH = _SVG_Height - _RelTierH - _SVG_Bottom_Pad - _LabelSpace
+		VAR _ShowRelative = _EffectiveTiers >= 3
+		VAR _ShowWaterfall = _EffectiveTiers >= 2
+		VAR _WaterfallMax = MAX ( _PY_Value, _AC_Value + _FC_Value )
+		VAR _ScaleDriver = IF ( _ShowWaterfall, MAX ( _MaxValue, _WaterfallMax ), _MaxValue )
+		VAR _SVG_Scale = DIVIDE ( _ScaleDriver, _ColAvailableH )
+
+		// Values of this month in pixels, used by the columns, the variance bar and the waterfall
+		VAR _HeightPY = DIVIDE ( _ValuePY, _SVG_Scale )
+		VAR _HeightACFC = DIVIDE ( _ValueACFC, _SVG_Scale )
+		VAR _HeightDelta = DIVIDE ( _DeltaPY, _SVG_Scale )
+		// Where the waterfall bar of this month starts: PY total plus the variance of all earlier months
+		VAR _HeightStart = DIVIDE ( _PY_Value + _DeltaPYCumulative, _SVG_Scale )
+		// Favorable variance (green), otherwise unfavorable or zero (red)
+		VAR _IsFavorable = _DeltaPY * businessImpact > 0
+		VAR _ThresholdTwoTier = 350
+		VAR _ThresholdOneTier = 280
+
+		//===============================================
+		// COLORS
+		//===============================================
+		VAR _ColorBlack = "#404040"
+		VAR _ColorLightGrey = "#A6A6A6"
+		VAR _ColorRed = "#E24B20"
+		VAR _ColorGreen = "#08787D"
+		// IBCS scaling band (scaling indicator): light blue area, and a thin, slightly darker line on its top edge
+		VAR _ColorScalingBand = "#DDEBF7"
+		VAR _ColorScalingBandLine = "#5B9BD5"
+
+		//===============================================
+		// SVG DECLARATION
+		//===============================================
+		VAR _DEBUG = 0
+
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open = IF (
+		    _TierCount = 0,
+		    "<svg xmlns='http://www.w3.org/2000/svg' x='0px' y='0px' width='" & _SVG_Width & "' height='"
+		        & _SVG_Height & "' style='width: " & _SVG_Width & "px; height: 100%; overflow: hidden'>",
+		    "<svg xmlns='http://www.w3.org/2000/svg' x='0px' y='0px' width='" & _SVG_Width & "' height='"
+		        & _SVG_Height & "' viewBox='0 0 " & _SVG_Width & " " & _SVG_Height
+		        & "' preserveAspectRatio='xMidYMid meet' style='overflow: hidden'>"
+		)
+		VAR _SVG_Close = "</svg>"
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0%' y='0%' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+
+		VAR _SVG_Style =
+		    "<style>
+		        <![CDATA[
+		          text{
+		            font-family: 'Segoe UI', sans-serif;
+		            font-size: " & ROUND ( _Em, 1 ) & "px;
+		            dominant-baseline: middle;
+		            text-anchor: middle;
+		          }
+		        ]]>
+		      </style>"
+
+		//===============================================
+		// STYLE AND PATTERNS
+		//===============================================
+		VAR SVG_HatchedPattern_Template = "
+		        <defs >
+		        <pattern id='<name>' patternUnits='userSpaceOnUse' width='8' height='8'>
+		            <rect x='0' y='0' width='8' height='8' fill='#FFFFFF' stroke-width='0'/>
+		            <path d='
+		                M-2,2 l4,-4
+		                M0,8 l8,-8
+		                M6,10 l4,-4'
+		            style='stroke:<color>; stroke-width:2' />
+		        </pattern>
+		        </defs>"
+
+		VAR SVG_HatchedPattern =
+		    SUBSTITUTE ( SUBSTITUTE ( SVG_HatchedPattern_Template, "<name>", "diagonal-stripe" ), "<color>", _ColorBlack )
+
+		VAR SVG_HatchedPatternRed =
+		    SUBSTITUTE ( SUBSTITUTE ( SVG_HatchedPattern_Template, "<name>", "diagonal-stripe-red" ), "<color>", _ColorRed )
+
+		VAR SVG_HatchedPatternGreen =
+		    SUBSTITUTE ( SUBSTITUTE ( SVG_HatchedPattern_Template, "<name>", "diagonal-stripe-green" ), "<color>", _ColorGreen )
+
+		VAR _SVG_StyleAndPatterns =
+		    _SVG_Style & SVG_HatchedPattern & SVG_HatchedPatternRed & SVG_HatchedPatternGreen
+
+		//===============================================
+		// RESPONSIVE: foreignObject (only used when _TierCount = 0)
+		//===============================================
+		VAR _SVG_ForeignObject =
+		    "<foreignObject x='-9999' y='-9999' width='1' height='1'><body xmlns='http://www.w3.org/1999/xhtml'><style>"
+		    & ".tier3 { display: block; } .tier2, .tier1 { display: none; }"
+		    & " @media (max-height: " & _ThresholdTwoTier
+		        & "px) { .tier3 { display: none; } .tier2 { display: block; } .tier1 { display: none; } }"
+		    & " @media (max-height: " & _ThresholdOneTier
+		        & "px) { .tier3 { display: none; } .tier2 { display: none; } .tier1 { display: block; } }"
+		    & "</style></body></foreignObject>"
+
+		//===============================================
+		// SCALING BAND (IBCS scaling indicator)
+		// The band stands for one value (scalingBandValue) in every chart that shows it. Charts with
+		// different scales draw it at different heights, so the reader sees at a glance how much the
+		// scales differ. It lies behind the columns, from the axis (value 0) up to the value, over the
+		// full width of the picture, so the pictures of neighboring months form one continuous band.
+		// It belongs to the columns only: the waterfall and the relative variance use other parts of the picture.
+		// Omitted, blank, zero or negative value: no band, and the picture is the same as without the parameter.
+		//===============================================
+		VAR _SVG_ScalingBand =
+		    IF (
+		        _ScalingBandValue > 0,
+		        VAR _BandTopY = _AxisY - DIVIDE ( _ScalingBandValue, _SVG_Scale )
+		        RETURN
+		            "<rect x='0' y='" & _BandTopY & "' width='" & _SVG_Width & "' height='"
+		                & _AxisY - _BandTopY & "' fill='" & _ColorScalingBand & "' stroke='none'></rect>"
+		                & "<line x1='0' x2='" & _SVG_Width & "' y1='" & _BandTopY & "' y2='" & _BandTopY
+		                    & "' stroke='" & _ColorScalingBandLine & "' stroke-width='2'></line>",
+		        ""
+		    )
+
+		//===============================================
+		// HIGHLIGHT (optional)
+		// A background in the given color behind the whole picture of this period, from the top to the bottom
+		// and over the full width, so the pictures of neighboring periods would form one continuous area.
+		// It marks a period, for example the year chosen in a slicer. It is drawn first, behind everything else.
+		// Omitted, blank or empty color: no background, and the picture is the same as without the parameter.
+		//===============================================
+		VAR _SVG_Highlight =
+		    IF (
+		        _HighlightColor <> "",
+		        "<rect x='0' y='0' width='" & _SVG_Width & "' height='" & _SVG_Height & "' fill='"
+		            & _HighlightColor & "' stroke='none'></rect>",
+		        ""
+		    )
+
+		//===============================================
+		// AXIS X
+		//===============================================
+		VAR _AxisX =
+		    "<line x1='" & 0 & "' x2='" & _SVG_Width & "' y1='" & _AxisY & "' y2='" & _AxisY
+		        & "' stroke='#000000' stroke-width='1'></line>"
+
+		VAR _AxisX_Labels =
+		    VAR _Value = LEFT ( FORMAT ( DATE ( 2023, _Month, 1 ), "mmm" ), 1 )
+		    RETURN
+		        "<text x='" & _ColumnsLeftOffset + _ColumnWidth / 2 & "' y='" & _AxisY + _Em
+		            & "' stroke='#000000' stroke-width='0'>" & _Value & "</text>"
+
+		VAR _SVG_AxisX = _AxisX & _AxisX_Labels
+
+		//===============================================
+		// COLUMN CHART: MONTHS
+		//===============================================
+		VAR _PY_Columns =
+		    VAR _Height = _HeightPY
+		    RETURN
+		        "<rect x='" & _ColumnsLeftOffset + _BaseColumnShift & "' y='" & _AxisY - _Height
+		            & "' height='" & _Height & "' width='" & _ColumnWidth & "' fill='" & _ColorLightGrey
+		            & "' stroke-width='0'></rect>"
+
+		VAR _ACFC_Columns =
+		    VAR _Height = _HeightACFC
+		    VAR _Fill =
+		        SWITCH ( _Type, "AC", _ColorBlack, "FC", "url(#diagonal-stripe)" )
+		    RETURN
+		        "<rect x='" & _ColumnsLeftOffset & "' y='" & _AxisY - _Height & "' height='" & _Height
+		            & "' width='" & _ColumnWidth & "' fill='" & _Fill & "' stroke='#000000' stroke-width='"
+		            & _OutlineStrokeWidth & "'></rect>"
+
+		VAR _ACFC_Labels =
+		    VAR _Height = _HeightACFC
+		    RETURN
+		        "<text x='" & _ColumnsLeftOffset + _ColumnWidth / 2 & "' y='" & _AxisY - _Height - 15 & "'>"
+		            & _ValueACFC & "</text>"
+
+		VAR _SVG_ColumnChart_Month =
+		    _PY_Columns & _ACFC_Columns & _ACFC_Labels
+
+		//===============================================
+		// VARIANCE BAR (AC/FC vs PY, shown in tier-1 mode)
+		// Thin colored bar showing absolute difference, similar to WithAbsoluteVariance
+		// Position: AC>=PY in the gap at the PY left edge, AC<PY from the PY right edge to the AC right edge
+		// Color: green when favorable or zero, red when unfavorable (depends on businessImpact)
+		//===============================================
+		VAR _VarBarWidth = ABS ( _BaseColumnShift )
+		VAR _Y_ACFC_Var = _AxisY - _HeightACFC
+		VAR _Y_PY_Var = _AxisY - _HeightPY
+		VAR _VarianceBarColor =
+		    IF ( ( _ValueACFC - _ValuePY ) * businessImpact >= 0, _ColorGreen, _ColorRed )
+		VAR _VarianceBarX =
+		    IF ( _ValueACFC >= _ValuePY,
+		        _ColumnsLeftOffset + _BaseColumnShift,
+		        _ColumnsLeftOffset + _BaseColumnShift + _ColumnWidth
+		    )
+		VAR _SVG_VarianceBar =
+		    "<rect x='" & _VarianceBarX & "' width='" & _VarBarWidth & "' y='"
+		        & MIN ( _Y_ACFC_Var, _Y_PY_Var ) & "' height='" & ABS ( _Y_ACFC_Var - _Y_PY_Var )
+		        & "' fill='" & _VarianceBarColor & "' stroke='" & _VarianceBarColor
+		        & "' stroke-width='1'></rect>"
+
+		//===============================================
+		// WATERFALL (absolute variance)
+		//===============================================
+		VAR _ACFCminusPY_Columns =
+		    VAR _Cumulative = _HeightStart
+		    VAR _Height = ABS ( _HeightDelta )
+		    VAR _Fill =
+		        SWITCH (
+		            _Type,
+		            "AC", IF ( _IsFavorable, _ColorGreen, _ColorRed ),
+		            "FC", IF ( _IsFavorable, "url(#diagonal-stripe-green)", "url(#diagonal-stripe-red)" ),
+		            "url(#diagonal-stripe-red)"
+		        )
+		    VAR _Stroke = IF ( _IsFavorable, _ColorGreen, _ColorRed )
+		    RETURN
+		        "<rect x='" & _ColumnsLeftOffset & "' y='"
+		            & _AxisY - _Cumulative + IF ( _DeltaPY > 0, - _HeightDelta, 0 ) & "' height='" & _Height
+		            & "' width='" & _ColumnWidth & "' fill='" & _Fill & "' stroke='" & _Stroke
+		            & "' stroke-width='" & _OutlineStrokeWidth & "'></rect>"
+
+		VAR _ACFCminusPY_Labels =
+		    VAR _Cumulative = _HeightStart
+		    RETURN
+		        "<text x='" & _ColumnsLeftOffset + _ColumnWidth / 2 & "' y='"
+		            & _AxisY - _Cumulative + IF ( _DeltaPY > 0, - _HeightDelta - 15, - _HeightDelta + 15 )
+		            & "'>" & FORMAT ( _DeltaPY, "+0;-0;0" ) & "</text>"
+
+		VAR _ACFCminusPY_Lines =
+		    VAR _Cumulative = _HeightStart
+		    RETURN
+		        "<line x1='" & _ColumnsLeftOffset + _ColumnWidth & "' x2='"
+		            & _ColumnsLeftOffset + _CategoryWidth + _ColumnsLeftOffset & "' y1='"
+		            & _AxisY - _Cumulative - _HeightDelta & "'  y2='" & _AxisY - _Cumulative - _HeightDelta
+		            & "' stroke='" & _ColorLightGrey & "' stroke-width='" & _ReferenceLineWidth
+		            & "'></line>"
+
+		VAR _LinePY =
+		    "<line x1='86' x2='" & _TotalCategoryPosition + _CategoryWidthYear & "' y1='"
+		        & _AxisY - DIVIDE ( _PY_Value, _SVG_Scale ) & "' y2='"
+		        & _AxisY - DIVIDE ( _PY_Value, _SVG_Scale ) & "' stroke='" & _ColorLightGrey
+		        & "' stroke-width='" & _ReferenceLineWidth & "'></line>"
+
+		VAR _LineACFC =
+		    "<line x1='" & _ColumnsLeftOffset + 13 * _CategoryWidth & "' x2='"
+		        & _TotalCategoryPosition + _CategoryWidthYear & "' y1='"
+		        & _AxisY - DIVIDE ( _AC_Value + _FC_Value, _SVG_Scale ) & "' y2='"
+		        & _AxisY - DIVIDE ( _AC_Value + _FC_Value, _SVG_Scale ) & "' stroke='" & _ColorLightGrey
+		        & "' stroke-width='" & _ReferenceLineWidth & "'></line>"
+
+		VAR _TotalVarianceColor =
+		    IF ( ( _FC_Value + _AC_Value - _PY_Value ) * businessImpact >= 0, _ColorGreen, _ColorRed )
+
+		VAR _TotalVariance =
+		    VAR _Height = ABS ( DIVIDE ( _FC_Value + _AC_Value - _PY_Value, _SVG_Scale ) )
+		    RETURN
+		        "<rect x='" & _TotalCategoryPosition + _CategoryWidthYear & "' y='"
+		            & _AxisY - DIVIDE ( _PY_Value, _SVG_Scale ) & "' height='" & _Height & "' width='"
+		            & _PinWidth & "' fill='" & _TotalVarianceColor & "' stroke-width='0'></rect>"
+
+		VAR _ACFC_Total_Label =
+		    VAR _Value = _AC_Value + _FC_Value - _PY_Value
+		    VAR _Height = DIVIDE ( _AC_Value + _FC_Value - _Value / 2, _SVG_Scale )
+		    RETURN
+		        "<text x='" & _TotalCategoryPosition + _CategoryWidthYear + _Em * 1.5 & "' y='"
+		            & _AxisY - _Height & "' stroke='#000000' stroke-width='0'>" & _Value & "</text>"
+
+		VAR _SVG_Waterfall =
+		    _ACFCminusPY_Columns & _ACFCminusPY_Labels & _ACFCminusPY_Lines & _LinePY & _LineACFC
+		        & _TotalVariance & _ACFC_Total_Label
+
+		//===============================================
+		// RELATIVE VARIANCE (monthly)
+		//===============================================
+		VAR _ClampedPct = MAX ( - _RelPinMax, MIN ( _RelPinMax, _DeltaPYPct ) )
+		VAR _IsOutlier = ABS ( _DeltaPYPct ) > _RelPinMax
+
+		VAR _AxisRelative =
+		    "<line x1='0' x2='" & _SVG_Width & "' y1='" & _RelAxisY & "' y2='" & _RelAxisY & "' stroke='"
+		        & _ColorLightGrey & "' stroke-width='" & _RelativeAxisLineWidth & "'></line>"
+
+		VAR _Label_DeltaPYPct =
+		    "<text x='" & _TotalCategoryPosition + _CategoryWidthYear + _Em & "' y='" & _RelAxisY
+		        & "' stroke='#000000' stroke-width='0'>ΔPY%</text>"
+
+		VAR _ACFCminusPY_Relative =
+		    VAR _Height = ABS ( _ClampedPct ) * _RelScale
+		    VAR _Fill = IF ( _DeltaPYPct * businessImpact > 0, _ColorGreen, _ColorRed )
+		    RETURN
+		        "<rect x='" & _ColumnsLeftOffset + 15 & "' y='"
+		            & _RelAxisY + IF ( _ClampedPct > 0, - _ClampedPct * _RelScale, 0 ) & "' height='"
+		            & _Height & "' width='" & _PinWidth & "' fill='" & _Fill & "' stroke-width='0'></rect>"
+
+		VAR _PinTipY = _RelAxisY - _ClampedPct * _RelScale
+		VAR _ACFCminusPY_RelativeBlackBox =
+		    VAR _Fill = SWITCH ( _Type, "AC", _ColorBlack, "FC", "url(#diagonal-stripe)" )
+		    VAR _PinCenterX = _ColumnsLeftOffset + 17.5
+		    RETURN
+		        IF (
+		            _IsOutlier,
+		            VAR _TriH = _PinHeadWidth
+		            VAR _TriW = _PinHeadWidth
+		            VAR _Dir = IF ( _DeltaPYPct > 0, -1, 1 )
+		            VAR _TipY = _PinTipY + _Dir * _TriH / 2
+		            VAR _BaseY = _PinTipY - _Dir * _TriH / 2
+		            RETURN
+		                "<polygon points='" & _PinCenterX & "," & _TipY & " " & ( _PinCenterX - _TriW / 2 )
+		                    & "," & _BaseY & " " & ( _PinCenterX + _TriW / 2 ) & "," & _BaseY & "' fill='"
+		                    & _Fill & "' stroke='" & _ColorBlack & "' stroke-width='" & _OutlineStrokeWidth
+		                    & "'/>",
+		            "<rect x='" & _PinCenterX - _PinHeadWidth / 2 & "' y='" & _PinTipY - _PinHeadWidth / 2
+		                & "' height='" & _PinHeadWidth & "' width='" & _PinHeadWidth & "' fill='" & _Fill
+		                & "' stroke='" & _ColorBlack & "' stroke-width='" & _OutlineStrokeWidth & "'></rect>"
+		        )
+
+		VAR _RelativeVariation_Labels =
+		    "<text x='" & _ColumnsLeftOffset + _ColumnWidth / 2 & "' y='"
+		        & _PinTipY + IF ( _DeltaPYPct > 0, - _PinHeadWidth / 2 - _Em * 0.6, _PinHeadWidth / 2 + _Em * 0.6 )
+		        & "'>" & FORMAT ( _DeltaPYPct, "+0;-0;0" ) & "</text>"
+
+		VAR _SVG_RelativeVariance =
+		    _AxisRelative & _Label_DeltaPYPct & _ACFCminusPY_RelativeBlackBox & _ACFCminusPY_Relative
+		        & _RelativeVariation_Labels
+
+		//===============================================
+		// RELATIVE VARIANCE (year total)
+		//===============================================
+		VAR _TotalDeltaPYPct = _DeltaPYPct
+		VAR _ClampedPctTotal = MAX ( - _RelPinMax, MIN ( _RelPinMax, _TotalDeltaPYPct ) )
+		VAR _IsOutlierTotal = ABS ( _TotalDeltaPYPct ) > _RelPinMax
+		VAR _PinTipYTotal = _RelAxisY - _ClampedPctTotal * _RelScale
+
+		VAR _AxisRelativeTotal =
+		    "<line x1='" & _TotalCategoryPosition & "' x2='" & _TotalCategoryPosition + _CategoryWidth
+		        & "' y1='" & _RelAxisY & "' y2='" & _RelAxisY & "' stroke='" & _ColorLightGrey
+		        & "' stroke-width='" & _RelativeAxisLineWidth & "'></line>"
+
+		VAR _ACFCminusPY_RelativeTotal =
+		    VAR _Height = ABS ( _ClampedPctTotal ) * _RelScale
+		    VAR _Fill = IF ( _TotalDeltaPYPct * businessImpact > 0, _ColorGreen, _ColorRed )
+		    RETURN
+		        "<rect x='" & _TotalCategoryPosition + _ColumnWidthYear / 2 & "' y='"
+		            & _RelAxisY + IF ( _ClampedPctTotal > 0, - _ClampedPctTotal * _RelScale, 0 )
+		            & "' height='" & _Height & "' width='" & _PinWidth & "' fill='" & _Fill
+		            & "' stroke-width='0'></rect>"
+
+		VAR _ACFCminusPY_RelativeBlackBoxTotal =
+		    VAR _TypeTotal = "FC"
+		    VAR _Fill = SWITCH ( _TypeTotal, "AC", _ColorBlack, "FC", "url(#diagonal-stripe)" )
+		    VAR _PinCenterX = _TotalCategoryPosition + _ColumnWidthYear / 2 + 3
+		    RETURN
+		        IF (
+		            _IsOutlierTotal,
+		            VAR _TriH = _PinHeadWidth
+		            VAR _TriW = _PinHeadWidth
+		            VAR _Dir = IF ( _TotalDeltaPYPct > 0, -1, 1 )
+		            VAR _TipY = _PinTipYTotal + _Dir * _TriH / 2
+		            VAR _BaseY = _PinTipYTotal - _Dir * _TriH / 2
+		            RETURN
+		                "<polygon points='" & _PinCenterX & "," & _TipY & " " & ( _PinCenterX - _TriW / 2 )
+		                    & "," & _BaseY & " " & ( _PinCenterX + _TriW / 2 ) & "," & _BaseY & "' fill='"
+		                    & _Fill & "' stroke='" & _ColorBlack & "' stroke-width='" & _OutlineStrokeWidth
+		                    & "'/>",
+		            "<rect x='" & _PinCenterX - _PinHeadWidth / 2 & "' y='"
+		                & _PinTipYTotal - _PinHeadWidth / 2 & "' height='" & _PinHeadWidth & "' width='"
+		                & _PinHeadWidth & "' fill='" & _Fill & "' stroke='" & _ColorBlack
+		                & "' stroke-width='" & _OutlineStrokeWidth & "'></rect>"
+		        )
+
+		VAR _RelativeVariation_LabelsTotal =
+		    "<text x='" & _TotalCategoryPosition + _ColumnWidthYear / 2 & "' y='"
+		        & _PinTipYTotal + IF ( _TotalDeltaPYPct > 0, - _PinHeadWidth / 2 - _Em * 0.6, _PinHeadWidth / 2 + _Em * 0.6 )
+		        & "' stroke='#000000' stroke-width='0'>" & FORMAT ( _TotalDeltaPYPct, "+0;-0;0" )
+		        & "</text>"
+
+		VAR _SVG_RelativeVarianceTotal =
+		    _AxisRelativeTotal & _ACFCminusPY_RelativeBlackBoxTotal & _ACFCminusPY_RelativeTotal
+		        & _RelativeVariation_LabelsTotal
+
+		//===============================================
+		// CONTENT GROUPS (for responsive mode)
+		// The highlight and the scaling band come first in each group, so everything else is drawn on top of them.
+		//===============================================
+		VAR _AllContent =
+		    _SVG_Highlight & _SVG_ScalingBand & _SVG_AxisX & _SVG_ColumnChart_Month & _SVG_Waterfall
+		        & _SVG_RelativeVariance & _SVG_RelativeVarianceTotal
+		VAR _TwoTierContent =
+		    _SVG_Highlight & _SVG_ScalingBand & _SVG_AxisX & _SVG_ColumnChart_Month & _SVG_Waterfall
+		VAR _OneTierContent =
+		    _SVG_Highlight & _SVG_ScalingBand & _SVG_AxisX & _SVG_VarianceBar & _SVG_ColumnChart_Month
+
+		//===============================================
+		// RESPONSIVE INNER SVGs (only used when _TierCount = 0)
+		//===============================================
+		VAR _VB_TwoTier_Y = _RelTierH
+		VAR _VB_TwoTier_H = _SVG_Height - _RelTierH
+		VAR _VB_OneTier_Y = _RelTierH
+		VAR _VB_OneTier_H = _SVG_Height - _RelTierH
+
+		VAR _InnerSVG_ThreeTier =
+		    "<svg class='tier3' width='100%' height='100%' viewBox='0 0 " & _SVG_Width & " " & _SVG_Height
+		        & "' preserveAspectRatio='xMidYMax meet'>"
+		        & _AllContent & "</svg>"
+
+		VAR _InnerSVG_TwoTier =
+		    "<svg class='tier2' width='100%' height='100%' viewBox='0 " & _VB_TwoTier_Y & " " & _SVG_Width
+		        & " " & _VB_TwoTier_H & "' preserveAspectRatio='xMidYMax meet'>"
+		        & _TwoTierContent & "</svg>"
+
+		VAR _InnerSVG_OneTier =
+		    "<svg class='tier1' width='100%' height='100%' viewBox='0 " & _VB_OneTier_Y & " " & _SVG_Width
+		        & " " & _VB_OneTier_H & "' preserveAspectRatio='xMidYMax meet'>"
+		        & _OneTierContent & "</svg>"
+
+		//===============================================
+		// COMBINE SVG
+		//===============================================
+		VAR _SVG = IF (
+		    _TierCount = 0,
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _SVG_ForeignObject
+		        & _SVG_StyleAndPatterns
+		        & _InnerSVG_ThreeTier & _InnerSVG_TwoTier & _InnerSVG_OneTier
+		        & _SVG_Close,
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _SVG_StyleAndPatterns
+		        & _SVG_Highlight & _SVG_ScalingBand & _SVG_AxisX & _SVG_ColumnChart_Month
+		        & IF ( NOT _ShowWaterfall, _SVG_VarianceBar, "" )
+		        & IF ( _ShowWaterfall, _SVG_Waterfall, "" )
+		        & IF ( _ShowRelative, _SVG_RelativeVariance & _SVG_RelativeVarianceTotal, "" )
+		        & _SVG_Close
+		)
+		RETURN
+		    _SVG
+	isHidden
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates one annual column (SVG image) for the start (PY) or the end (AC) of a monthly waterfall built with ColumnChart.WithWaterfall, on the scale of the monthly columns.
+/// PY is neutral grey and connects to the first month; AC is dark and connects from the last month. ColumnChart.WithWaterfall calls this function for month 0 and month 13; call it directly when you need your own data label.
+/// Optional IBCS scaling band: with scalingBandValue, a light blue band from the axis up to that value is drawn behind the column, as in the monthly columns of the same chart.
+/// @param {string} scenario
+/// usage example: "PY" or "AC" (scenario of the annual column)
+/// @param {scalar} totalValue
+/// usage example: [Monthly Waterfall PY Total] (annual total, in the same units as the monthly values)
+/// @param {scalar} scaleMax
+/// usage example: [Monthly Waterfall Scale] (scale shared with the monthly columns: the scaleMax they get; it must be at least as high as both annual totals)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( [Monthly Waterfall AC Total], "0.0" ) (formatted data label above the column; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {int64} imageHeight
+/// usage example: 0 (default height 620px; use >0 for custom height in px)
+/// @param {scalar} scalingBandValue
+/// usage example: [Highest Monthly Value] (optional: top of the IBCS scaling band, in the same units as totalValue; the same value as in the monthly columns; omitted or BLANK() draws no band)
+/// @param {int64} tierCount
+/// usage example: 3 (optional: tier count of the monthly columns next to it; 3 or 0 keeps the upper 30% of the height free, 2 or 1 uses the whole height; omitted = 3)
+/// @param {scalar} highlightColor
+/// usage example: IF ( [Is Selected Year], "#FFF4BF" ) (optional: background color behind the whole picture, as in the monthly columns, for example to mark the period chosen in a slicer; omitted, BLANK() or "" draws no background)
+/// @returns SVG image (data:image/svg+xml URI) of an annual PY or AC column
+function 'PowerofBI.IBCS.ColumnChart.WaterfallTotal' =
+		(
+		    // scenario of the annual column: "PY" (grey, connects to the first month) or "AC" (dark, connects from the last month)
+		    scenario: STRING VAL,
+		    // annual total, in the same units as the monthly values: [Monthly Waterfall PY Total]
+		    totalValue: SCALAR VAL,
+		    // scale shared with the monthly columns, the scaleMax they get: [Monthly Waterfall Scale]
+		    scaleMax: SCALAR VAL,
+		    // formatted data label above the column: FORMAT ( [Monthly Waterfall AC Total], "0.0" )
+		    dataLabel: STRING VAL,
+		    // image height in pixels, 0 = default 620px: 0
+		    imageHeight: INT64 VAL,
+		    // optional, top of the IBCS scaling band in the units of totalValue;
+		    // omitted or BLANK() = no band: [Highest Monthly Value]
+		    scalingBandValue: SCALAR VAL = BLANK (),
+		    // optional, tiers of the monthly columns next to it: 3 or 0 keeps the upper 30% free,
+		    // 2 or 1 uses the whole height; omitted = 3: 3
+		    tierCount: INT64 VAL = 3,
+		    // optional, background color behind the whole picture, as in the monthly columns;
+		    // omitted, BLANK() or "" = no background: "#FFF4BF"
+		    highlightColor: SCALAR VAL = BLANK ()
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function draws one annual column that stands in front of the first month (PY) or behind the
+		// last month (AC) of a waterfall built with ColumnChart.WithWaterfall.
+		//
+		// This function generates:
+		// - optional highlight (background in the given color behind the whole picture)
+		// - optional IBCS scaling band behind the column (light blue area with a thin, darker line on top)
+		// - connector line to the first month (PY) or from the last month (AC)
+		// - annual column: grey for PY, dark for AC
+		// - data label
+		// - axis line
+		// - category label (PY or AC)
+		//
+		// The layout numbers below (font size 16pt, widths in em, 30% tier, paddings, default height 620px)
+		// are repeated in ColumnChart.WithWaterfall and ColumnChart.WaterfallMonthlyPinsUnder.
+		// Change them in all three functions together, or the pictures no longer join up.
+		//=================================================================================================
+		// LAYOUT
+		//=================================================================================================
+		// Font size in points and in pixels (1pt = 4/3 px); the pixel size is the layout unit of the chart
+		VAR _FontSizePt = 16
+		VAR _Em = _FontSizePt * 4 / 3
+
+		// Image size: the height is given, the width is 4 em like a monthly picture
+		VAR _SVG_Height = IF ( imageHeight = 0, 620, imageHeight )
+		VAR _SVG_Width = _Em * 4
+
+		// The column is 2 em wide and centered
+		VAR _ColumnWidth = _Em * 2
+		VAR _ColumnX = ( _SVG_Width - _ColumnWidth ) / 2
+
+		// Room below the axis for the category label, and above the column for the data label
+		VAR _BottomPad = _Em * 1.5
+		VAR _LabelSpace = _Em * 3
+
+		// With 3 tiers (or 0 = responsive) the monthly columns keep the upper 30% for the relative variance
+		VAR _RelativeTierHeight =
+		    IF ( tierCount = 0 || tierCount >= 3, _SVG_Height * 0.30, 0 )
+
+		// Height that is left for the column itself
+		VAR _ColumnAvailableHeight = _SVG_Height - _RelativeTierHeight - _BottomPad - _LabelSpace
+
+		//=================================================================================================
+		// SCALING
+		//=================================================================================================
+		// Data units per pixel. A total above scaleMax widens the scale, so the column never leaves its area
+		VAR _ScaleDriver = MAX ( scaleMax, ABS ( totalValue ) )
+		VAR _SVG_Scale = DIVIDE ( _ScaleDriver, _ColumnAvailableHeight )
+
+		// Y position of the axis (value 0)
+		VAR _AxisY = _SVG_Height - _BottomPad
+
+		// Column: height, upper edge, and the position of its data label (above a positive, below a negative column)
+		VAR _BarHeight = ABS ( DIVIDE ( totalValue, _SVG_Scale ) )
+		VAR _BarY = IF ( totalValue >= 0, _AxisY - _BarHeight, _AxisY )
+		VAR _ValueY = IF ( totalValue >= 0, _AxisY - _BarHeight - 15, _AxisY + _BarHeight + 15 )
+
+		// Height at which the connector line meets the neighboring month
+		VAR _ConnectorY = _AxisY - DIVIDE ( totalValue, _SVG_Scale )
+
+		//=================================================================================================
+		// COLORS
+		//=================================================================================================
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+
+		// PY column and connector lines
+		VAR _ColorLightGrey = "#A6A6A6"
+
+		// Axis line
+		VAR _ColorAxis = "#000000"
+
+		// IBCS scaling band (scaling indicator): light blue area, and a thin, slightly darker line on its top edge
+		VAR _ColorScalingBand = "#DDEBF7"
+		VAR _ColorScalingBandLine = "#5B9BD5"
+
+		// PY: grey column without outline. AC: dark column with a dark outline
+		VAR _BarColor = IF ( scenario = "PY", _ColorLightGrey, _ColorBlack )
+		VAR _BarStroke = IF ( scenario = "PY", "none", _ColorBlack )
+
+		//=================================================================================================
+		// SVG GENERATION: Build all SVG components
+		//=================================================================================================
+		// Optional highlight: a background in the given color behind the whole picture, from the top to the bottom
+		// and over the full width, as in the monthly columns. It is drawn first, behind everything else.
+		// Omitted, blank or empty color: no background, and the picture is the same as without the parameter.
+		VAR _SVG_Highlight =
+		    IF (
+		        highlightColor <> "",
+		        "<rect x='0' y='0' width='" & _SVG_Width & "' height='" & _SVG_Height & "' fill='"
+		            & highlightColor & "' stroke='none'></rect>",
+		        ""
+		    )
+
+		// The band stands for one value (scalingBandValue) in every chart that shows it. Charts with different
+		// scales draw it at different heights, so the reader sees at a glance how much the scales differ.
+		// It lies behind the column, from the axis (value 0) up to the value, over the full width of the picture.
+		// Omitted, blank, zero or negative value: no band, and the picture is the same as without the parameter.
+		VAR _SVG_ScalingBand =
+		    IF (
+		        scalingBandValue > 0,
+		        VAR _BandTopY = _AxisY - DIVIDE ( scalingBandValue, _SVG_Scale )
+		        RETURN
+		            "<rect x='0' y='" & _BandTopY & "' width='" & _SVG_Width
+		                & "' height='" & _AxisY - _BandTopY
+		                & "' fill='" & _ColorScalingBand & "' stroke='none' />"
+		                & "<line x1='0' x2='" & _SVG_Width & "' y1='" & _BandTopY & "' y2='" & _BandTopY
+		                & "' stroke='" & _ColorScalingBandLine & "' stroke-width='2' />",
+		        ""
+		    )
+
+		// Connector line: from the column to the right edge (PY) or from the left edge to the column (AC)
+		VAR _SVG_Connector =
+		    IF (
+		        scenario = "PY",
+		        "<line x1='" & _ColumnX + _ColumnWidth & "' x2='" & _SVG_Width
+		            & "' y1='" & _ConnectorY & "' y2='" & _ConnectorY
+		            & "' stroke='" & _ColorLightGrey & "' stroke-width='0.8' />",
+		        IF (
+		            scenario = "AC",
+		            "<line x1='0' x2='" & _ColumnX
+		                & "' y1='" & _ConnectorY & "' y2='" & _ConnectorY
+		                & "' stroke='" & _ColorLightGrey & "' stroke-width='0.8' />",
+		            ERROR ( "PowerofBI.IBCS.ColumnChart.WaterfallTotal: the scenario must be ""PY"" or ""AC""." )
+		        )
+		    )
+
+		// MIME type prefix for inline SVG data URI
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+
+		// SVG root element; the viewBox lets the picture scale with the cell it is shown in
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='" & _SVG_Width & "' height='" & _SVG_Height
+		        & "' viewBox='0 0 " & _SVG_Width & " " & _SVG_Height
+		        & "' preserveAspectRatio='xMidYMid meet' style='overflow:hidden'>"
+
+		// SVG closing tag
+		VAR _SVG_Close = "</svg>"
+
+		// One text style for both labels
+		VAR _SVG_Style =
+		    "<style><![CDATA[text{font-family:'Segoe UI',sans-serif;font-size:" & _Em
+		        & "px;dominant-baseline:middle;text-anchor:middle;}]]></style>"
+
+		// Axis line over the full width
+		VAR _SVG_Axis =
+		    "<line x1='0' x2='" & _SVG_Width & "' y1='" & _AxisY & "' y2='" & _AxisY
+		        & "' stroke='" & _ColorAxis & "' stroke-width='1' />"
+
+		// Annual column
+		VAR _SVG_Bar =
+		    "<rect x='" & _ColumnX & "' y='" & _BarY & "' width='" & _ColumnWidth & "' height='" & _BarHeight
+		        & "' fill='" & _BarColor & "' stroke='" & _BarStroke & "' stroke-width='1' />"
+
+		// Data label above (or below) the column
+		VAR _SVG_DataLabel =
+		    "<text x='" & _ColumnX + _ColumnWidth / 2 & "' y='" & _ValueY & "'>" & dataLabel & "</text>"
+
+		// Category label under the axis: PY or AC
+		VAR _SVG_CategoryLabel =
+		    "<text x='" & _ColumnX + _ColumnWidth / 2 & "' y='" & _AxisY + _Em & "'>" & scenario & "</text>"
+
+		// The highlight and the scaling band come first, so everything else is drawn on top of them
+		VAR _SVG =
+		    _SVG_Header
+		        & _SVG_Open
+		        & _SVG_Style
+		        & _SVG_Highlight
+		        & _SVG_ScalingBand
+		        & _SVG_Connector
+		        & _SVG_Bar
+		        & _SVG_DataLabel
+		        & _SVG_Axis
+		        & _SVG_CategoryLabel
+		        & _SVG_Close
+		RETURN
+		    _SVG
+	isHidden
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a vertical waterfall chart (SVG image), e.g., for a P&L statement: one bar per row, each starting where the row above ended
+/// @param {string} scenario
+/// usage example: "AC", "PY", or "PL" (scenario: black for AC, grey for PY, outlined for PL)
+/// @param {table} tableBase
+/// usage example: ALLSELECTED ( 'P&L' ) (table with all rows of the P&L structure; it must hold every row, not only the current one, and contain indexColumn and level2Column)
+/// @param {anyref} mainValueMeasure
+/// usage example: [Amount] (measure that returns monetary amount)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( [Amount], "$#,0" ) (formatted data label string, e.g., "$1,500"; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {anyref} rowSignMeasure
+/// usage example: [Row Sign] (measure that returns "+", "-", or "=" for the current row, e.g. SELECTEDVALUE ( 'P&L'[Sign] ))
+/// @param {anyref} indexColumn
+/// usage example: 'P&L'[Row Index] (column with row index for proper ordering)
+/// @param {scalar} scaleMax
+/// usage example: MAXX ( ALLSELECTED ( 'P&L'[Line Item] ), ABS ( [Amount] ) ) (maximum absolute value for scaling)
+/// @param {anyref} level2Column
+/// usage example: 'P&L'[SubCategory] (second hierarchical level: the detail rows inside a group; a row where this column is not in scope is drawn as the subtotal of its group. The first level needs no parameter)
+/// @param {int64} imageWidth
+/// usage example: 400 (image width in px, same as on the Format pane)
+/// @param {int64} imageHeight
+/// usage example: 25 (image height in px, same as on the Format pane)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.Waterfall.Vertical' =
+		(
+		    // scenario: "AC" (black), "PY" (grey), or "PL" (outlined)
+		    scenario: STRING VAL,
+		    // table with all rows of the P&L structure (every row, not only the current one): ALLSELECTED ( 'P&L' )
+		    tableBase: TABLE VAL,
+		    // measure that returns monetary amount: [Amount]
+		    mainValueMeasure: ANYREF EXPR,
+		    // formatted data label: FORMAT ( [Amount], "$#,0" )
+		    dataLabel: STRING VAL,
+		    // measure that returns "+", "-", or "=" for the current row: [Row Sign]
+		    rowSignMeasure: ANYREF EXPR,
+		    // column with row index for ordering: 'P&L'[Row Index]
+		    indexColumn: ANYREF EXPR,
+		    // maximum absolute value for scaling: MAXX ( ALLSELECTED ( 'P&L'[Line Item] ), ABS ( [Amount] ) )
+		    scaleMax: SCALAR VAL,
+		    // second hierarchical level, the detail rows inside a group (the first level needs no parameter): 'P&L'[SubCategory]
+		    level2Column: ANYREF EXPR,
+		    // image width in px: 400
+		    imageWidth: INT64 VAL,
+		    // image height in px: 25
+		    imageHeight: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function renders a vertical waterfall for hierarchical P&L structures (AC/PY/PL styling).
+		//
+		// This function generates:
+		// - Waterfall bars with running total positioning (level-2 detail rows)
+		// - Styling by scenario: AC (solid black), PY (grey fill), PL (outline only, no fill)
+		// - Vertical connector lines at top and bottom of each bar
+		// - Subtotal marker lines for level-1 group boundaries (grey vertical lines)
+		// - Data labels anchored relative to bar direction (start/end alignment)
+		// - Bold labels for subtotal rows (= sign)
+		// - Handles hierarchical P&L with level-1 subtotals and level-2 detail rows
+		// - Signed value logic: + rows add, - rows subtract from running total
+		//=================================================================================================
+		//-------------------------------------------------------------------------------------------------
+		// SVG layout
+		//-------------------------------------------------------------------------------------------------
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// Font size in px (scales with row height, matching BarChart.AbsoluteValues)
+		VAR _Em = imageHeight * 0.6
+
+		// Outline width applied to bar borders
+		VAR _OutlineWidth = 0.5
+
+		// Horizontal offset between bar end and data label
+		VAR _LabelOffset = _Em * 0.15
+
+		// Width available for bar drawing, matching AbsoluteVariance at the same image width
+		VAR _DrawableWidth = INT ( imageWidth * 0.375 / 2 ) * 2
+
+		// Vertical placement of bars (centered in row height)
+		VAR _MainBarYPosition = ( imageHeight - _Em ) / 2
+
+		// AC (actuals): solid dark fill
+		VAR _ColorBlack = "#404040"
+		// Outline color (same as AC)
+		VAR _ColorOutline = _ColorBlack
+		// PY (previous year): neutral grey reference fill
+		VAR _ColorGrey = "#C6C6C6"
+		// Secondary grey for markers and connectors
+		VAR _ColorLightGrey = "#A6A6A6"
+		VAR _SVG_Style =
+		    "<style>text{font-family:'Segoe UI', sans-serif;font-size:"
+		        & _Em
+		        & "px;dominant-baseline:central;}</style>"
+
+		//-------------------------------------------------------------------------------------------------
+		// Row level detection
+		//-------------------------------------------------------------------------------------------------
+		VAR _IsLevel2 = ISINSCOPE ( level2Column )  // TRUE if in a detail row (level 2)
+
+		// Amount and sign of the current row. Each is evaluated once here and reused below
+		VAR _ValueMain = mainValueMeasure
+		VAR _RowSign = rowSignMeasure
+
+		//-------------------------------------------------------------------------------------------------
+		// Running total (ONLY level-2 rows, ordered by index)
+		//-------------------------------------------------------------------------------------------------
+		// Index of the current row (works for level-1 and level-2 rows)
+		VAR _CurrentIndex = MIN ( indexColumn )
+
+		// Highest index within the level-1 group
+		VAR _GroupLastIndex =
+		    CALCULATE (
+		        MAX ( indexColumn ),
+		        REMOVEFILTERS ( level2Column )
+		    )
+
+		// Earlier detail rows with their signed amounts, read from the model once for both running totals.
+		// Only "-" rows need the rows up to the end of their group.
+		VAR _LastIndexNeeded =
+		    IF (
+		        _RowSign = "-",
+		        MAX ( _CurrentIndex, _GroupLastIndex ),
+		        _CurrentIndex
+		    )
+		VAR _EarlierRows =
+		    FILTER (
+		        ADDCOLUMNS (
+		            FILTER (
+		                tableBase,
+		                indexColumn < _LastIndexNeeded
+		                    && NOT ISBLANK ( level2Column )
+		            ),
+		            "@Index", indexColumn,
+		            "@Sign", rowSignMeasure
+		        ),
+		        [@Sign] <> "="
+		    )
+		VAR _SignedRows =
+		    ADDCOLUMNS (
+		        _EarlierRows,
+		        "@SignedAmount",
+		            SWITCH ( [@Sign], "+", 1, "-", -1, 0 )
+		                * CALCULATE ( mainValueMeasure )
+		    )
+
+		// Running total of all detail rows before the current row
+		VAR _RunningTotal =
+		    SUMX (
+		        FILTER ( _SignedRows, [@Index] < _CurrentIndex ),
+		        [@SignedAmount]
+		    )
+
+		// Rectangle starting position: 0 for subtotals (=), running total for detail rows
+		VAR _Start =
+		    IF ( _RowSign = "=", 0, _RunningTotal )
+
+		//-------------------------------------------------------------------------------------------------
+		// Marker logic (only for level-2 rows)
+		//  + rows → Level-1 value
+		//  - rows → running total before the last row of the group
+		//-------------------------------------------------------------------------------------------------
+		// Running total of the detail rows before the last row of the current level-1 group
+		VAR _TotalBeforeGroupLastRow =
+		    SUMX (
+		        FILTER ( _SignedRows, [@Index] < _GroupLastIndex ),
+		        [@SignedAmount]
+		    )
+		VAR _MarkerValue =
+		    IF (
+		        _IsLevel2,
+		        IF (
+		            _RowSign = "-",  // For minus rows, use the running total before the last row of the group
+		            _TotalBeforeGroupLastRow,
+		            CALCULATE (
+		                mainValueMeasure,
+		                REMOVEFILTERS ( level2Column )
+		            )  // For plus rows, use level-1 total
+		        )
+		    )
+
+		// X-coordinate of the vertical variance marker line
+		VAR _MarkerX =
+		    IF (
+		        _IsLevel2 && NOT ISBLANK ( _MarkerValue ),
+		        DIVIDE ( _MarkerValue, scaleMax ) * _DrawableWidth  // Scale to SVG width
+		    )
+
+		//-------------------------------------------------------------------------------------------------
+		// Change (delta)
+		//-------------------------------------------------------------------------------------------------
+		VAR _Change =
+		    SWITCH (
+		        _RowSign,
+		        "+", _ValueMain,
+		        "-", - _ValueMain,
+		        "=", _ValueMain,
+		        0
+		    )
+
+		//-------------------------------------------------------------------------------------------------
+		// Geometry
+		//-------------------------------------------------------------------------------------------------
+		VAR _X =
+		    DIVIDE (
+		        _Start + IF ( _Change < 0, _Change, 0 ),  // Adjust X for negative changes (downward bars)
+		        scaleMax
+		    )
+		        * _DrawableWidth  // Scale to SVG width
+
+		VAR _Width =
+		    ROUND ( ABS ( _Change ) / scaleMax * _DrawableWidth, 1 )  // Absolute width, scaled to SVG
+		//-------------------------------------------------------------------------------------------------
+		// Colors
+		//-------------------------------------------------------------------------------------------------
+		VAR _BarFill =
+		    SWITCH (
+		        scenario,  // AC (solid black), PY (grey), PL (outline only)
+		        "AC", _ColorBlack,
+		        "PY", _ColorGrey,
+		        "PL", "none"
+		    )
+
+		// Stroke: white for AC (invisible outline), grey for PY, black for PL (visible outline)
+		VAR _BarStroke =
+		    SWITCH (
+		        scenario,
+		        "AC", "#FFFFFF",
+		        "PY", _ColorGrey,
+		        "PL", _ColorOutline
+		    )
+
+		//-------------------------------------------------------------------------------------------------
+		// Label positioning
+		//-------------------------------------------------------------------------------------------------
+		VAR _Anchor = IF ( _Change >= 0, "start", "end" )  // Anchor position based on bar direction
+		VAR _DX = IF ( _Change >= 0, _LabelOffset, -_LabelOffset )  // Horizontal offset for label
+		//-------------------------------------------------------------------------------------------------
+		// SVG assembly
+		//-------------------------------------------------------------------------------------------------
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='"
+		        & imageWidth
+		        & "' height='"
+		        & imageHeight
+		        & "'>"
+		VAR _SVG_Close = "</svg>"
+
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0' y='0' width='" & imageWidth
+		            & "' height='"
+		            & imageHeight
+		            & "' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+		VAR _SVGMarker =
+		    IF (
+		        _IsLevel2,
+		        "<line title='vertical subtotal line' x1='" & _MarkerX
+		            & "' x2='"
+		            & _MarkerX
+		            & "' y1='0' y2='"
+		            & imageHeight
+		            & "' stroke='"
+		            & _ColorLightGrey
+		            & "' stroke-width='1'></line>",
+		        ""
+		    )
+		VAR _SVGBody =
+		    "<rect title='main rectangle' x='" & _X & "' y='"
+		        & _MainBarYPosition
+		        & "' width='"
+		        & _Width
+		        & "' height='"
+		        & _Em
+		        & "' fill='"
+		        & _BarFill
+		        & "' stroke='"
+		        & _BarStroke
+		        & "' stroke-width='"
+		        & _OutlineWidth
+		        & "'></rect>"
+		        & "<line title='small vertical line on the top of the bar' x1='"
+		        & _X
+		        + IF (
+		            _Change < 0 || _RowSign = "=",
+		            _Width,
+		            0
+		        )
+		        & "' x2='"
+		        & _X
+		        + IF (
+		            _Change < 0 || _RowSign = "=",
+		            _Width,
+		            0
+		        )
+		        & "' y1='0' y2='"
+		        & _MainBarYPosition
+		        & "' stroke='"
+		        & _ColorLightGrey
+		        & "' stroke-width='0.5'></line>"
+		        & "<line title='small vertical line on the bottom of the bar' x1='"
+		        & _X + IF ( _Change > 0, _Width, 0 )
+		        & "' x2='"
+		        & _X + IF ( _Change > 0, _Width, 0 )
+		        & "' y1='"
+		        & ( _MainBarYPosition + _Em )
+		        & "' y2='"
+		        & imageHeight
+		        & "' stroke='"
+		        & _ColorLightGrey
+		        & "' stroke-width='0.5'></line>"
+		        & "<text title='data label' text-anchor='"
+		        & _Anchor
+		        & "' x='"
+		        & IF ( _Change >= 0, _X + _Width, _X )
+		        & "' dx='"
+		        & _DX
+		        & "' y='"
+		        & ( imageHeight / 2 )
+		        & "' font-weight='"
+		        & IF ( _RowSign = "=", "bold", "normal" )
+		        & "'>"
+		        & dataLabel
+		        & "</text>"
+		VAR _SVG =
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _SVGMarker
+		        & _SVGBody
+		        & _SVG_Style
+		        & _SVG_Close
+		RETURN
+		    IF ( _RowSign IN { "+", "-", "=" }, _SVG )
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Creates a pie chart (SVG image) showing percentage of total (e.g., "21%")
+/// @param {double} mainValue
+/// usage example: DIVIDE ( [AC], CALCULATE ( [AC], ALLSELECTED ( 'Payment Mode'[Payment Mode] ) ) ) (percentage as decimal, e.g., 0.25 for 25%)
+/// @param {string} dataLabel
+/// usage example: FORMAT ( [AC % of Total], "#,0%" ) (formatted percentage label, e.g., "25%"; put into the picture as it is, so write & as &amp; and < as &lt;)
+/// @param {boolean} isTotalRow
+/// usage example: NOT ( ISINSCOPE ( 'Payment Mode'[Payment Mode] ) ) (indicates if row is a total row)
+/// @param {boolean} showPieChart
+/// usage example: TRUE () (toggle to display the pie chart or not)
+/// @param {int64} fontSize
+/// usage example: 0 (font size in points for data label; 0 = default 14pt)
+/// @param {int64} imageWidth
+/// usage example: 0 (default width 350px; use >0 for custom width in px)
+/// @returns SVG image (data:image/svg+xml URI for embedding in table cells)
+function 'PowerofBI.IBCS.Extras.PieChart.PctOfTotal' =
+		(
+		    // share of the total as a decimal fraction (0.21 for 21%): [AC % of Total]
+		    mainValue: DOUBLE VAL,
+		    // formatted data label: FORMAT ( [AC % of Total], "#,0%" )
+		    dataLabel: STRING VAL,
+		    // is it a total row (bold label): NOT ( ISINSCOPE ( 'Payment Mode'[Payment Mode] ) )
+		    isTotalRow: BOOLEAN VAL,
+		    // draw the pie (TRUE()) or only the label (FALSE()): TRUE()
+		    showPieChart: BOOLEAN VAL,
+		    // font size in points, also sets the size of the pie, 0 = default 14pt: 0
+		    fontSize: INT64 VAL,
+		    // image width in pixels, 0 = default 350px: 0
+		    imageWidth: INT64 VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function draws a pie chart with a data label showing percentage of total.
+		//
+		// This function generates:
+		// - Optional pie chart rendering (toggle via showPieChart parameter)
+		// - Pie chart with grey background segment and dark fill for the selected share
+		// - Full circle rendering when percentage equals 100%
+		// - Data label in italic style, positioned to the left of the pie
+		// - Adjustable font size controls both label sizing and pie radius
+		// - Embedded sort key for stable ordering in Power BI visuals
+		//=================================================================================================
+		// When = 1, draws a debug rectangle showing the SVG boundaries (useful during layout tuning)
+		VAR _DEBUG = 0
+
+		// Default image width
+		VAR _SVG_Width_Default = 350
+
+		// Use specified image width or default
+		VAR _SVG_Width =
+		    IF ( imageWidth > 0, imageWidth, _SVG_Width_Default )
+
+		// Font size (fallback to 14pt if not specified)
+		VAR _FontSize = IF ( fontSize > 0, fontSize, 14 )
+
+		// Font weight: bold for total rows, normal for others
+		VAR _FontWeight = IF ( isTotalRow, "bold", "normal" )
+
+		//===============================================
+		// Color settings
+		//===============================================
+		// AC (actuals): solid dark fill (also used for pie segment and font)
+		VAR _ColorBlack = "#404040"
+		// Background color for unfilled pie segment
+		VAR _PieBackgroundFillColor = "#E0E0E0"
+
+		// Ranking value used for sorting in visuals (ensures consistent sort order)
+		VAR _Rank = 1000000000000 + ROUND ( mainValue * 10000, 0 )
+
+		//===============================================
+		// SVG scaffolding
+		//===============================================
+		VAR _SVG_Header = "data:image/svg+xml;utf8,"
+		VAR _SVG_Open =
+		    "<svg xmlns='http://www.w3.org/2000/svg' width='"
+		        & _SVG_Width
+		        & "' >"
+		VAR _SVG_Close = "</svg>"
+
+		// Convert font size from pt to px (approximate conversion)
+		VAR _Em = _FontSize * 4 / 3
+
+		// Padding before the text
+		VAR _LeftPadding = _Em * 2.5
+
+		// Embedded CSS for SVG
+		VAR _SVG_Style =
+		    "<style>text{font-family:'Segoe UI', sans-serif;font-size:"
+		        & _Em
+		        & "px;font-weight:"
+		        & _FontWeight
+		        & ";font-style:italic;dominant-baseline:central;}</style>"
+
+		// Hidden comment to support custom sort order in visuals
+		VAR _SVG_SortBy = "/*SortBy:" & _Rank & "*/"
+
+		// Debug overlay to visualize available drawing area
+		VAR _SVG_DebugBox =
+		    IF (
+		        _DEBUG,
+		        "<rect id='rect-debug-box' x='0' y='0' width='100%' height='100%' fill='#FFFFAA' stroke-width='1' stroke='#FF0000' />",
+		        ""
+		    )
+
+		// SVG text element for the percentage label
+		VAR _SVG_Text =
+		    "<text x='" & _LeftPadding & "' y='50%' dy='2' fill='"
+		        & _ColorBlack
+		        & "' alignment-baseline='middle' text-anchor='end'>"
+		        & dataLabel
+		        & "</text>"
+
+		// Pie chart rendering logic
+		VAR _SVG_pie =
+		    VAR _Percentage = mainValue * 100
+
+		    // Radius of the pie chart
+		    VAR _R = _Em * 0.75
+
+		    // Center X and Y coordinates for the pie chart
+		    VAR _CX = _R + _Em * 3
+		    VAR _CY = _R + 4
+
+		    // Render full circle if 100%
+		    VAR _FullCircle =
+		        "<circle cx='" & _CX & "' cy='" & _CY & "' r='" & _R
+		            & "' fill='"
+		            & _ColorBlack
+		            & "'/>"
+
+		    // Calculate angles for partial arc
+		    VAR _Angle = DIVIDE ( _Percentage, 100 ) * 2 * PI ()
+		    VAR _StartAngle = -PI () / 2
+		    VAR _EndAngle = _StartAngle + _Angle
+
+		    // Calculate arc endpoint coordinates
+		    VAR _X = _CX + _R * COS ( _EndAngle )
+		    VAR _Y = _CY + _R * SIN ( _EndAngle )
+
+		    // SVG Arc flag: 1 if arc is greater than 180 degrees
+		    VAR _LargeArcFlag = IF ( _Percentage > 50, 1, 0 )
+
+		    // SVG path for pie chart segment (background + filled arc)
+		    VAR _Segment =
+		        "<circle cx='" & _CX & "' cy='" & _CY & "' r='" & _R
+		            & "' fill='"
+		            & _PieBackgroundFillColor
+		            & "' stroke='white' stroke-width='0.5'/>"
+		            & "<path d='M"
+		            & _CX
+		            & ","
+		            & _CY
+		            & " L"
+		            & _CX
+		            & ","
+		            & _CY - _R
+		            & " A"
+		            & _R
+		            & ","
+		            & _R
+		            & " 0 "
+		            & _LargeArcFlag
+		            & ",1 "
+		            & _X
+		            & ","
+		            & _Y
+		            & " Z' fill='"
+		            & _ColorBlack
+		            & "' stroke='white' stroke-width='0.5' />"
+
+		    // Return full or partial pie chart if enabled
+		    RETURN
+		        IF (
+		            showPieChart,
+		            IF ( _Percentage = 100, _FullCircle, _Segment ),
+		            ""
+		        )
+
+		// Final SVG string (data URI)
+		VAR _SVG =
+		    _SVG_Header & _SVG_Open & _SVG_DebugBox & _SVG_Style
+		        & _SVG_SortBy
+		        & _SVG_Text
+		        & _SVG_pie
+		        & _SVG_Close
+
+		// Output SVG
+		RETURN
+		    _SVG
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+
+/// Builds a 3-line IBCS-guided title string separated by line breaks.
+/// An empty second or third line is left out (no trailing blank lines). Returns text, not an SVG image.
+/// @param {string} line1
+/// usage example: "Net profit in mUSD" (first line: what and unit)
+/// @param {string} line2
+/// usage example: "variance from location average" (second line: how/context)
+/// @param {string} line3
+/// usage example: "2016..2022 AC, 2023..2024 PL" (third line: time range and scenario)
+/// @returns String with lines separated by UNICHAR(10) for multi-line display
+function 'PowerofBI.IBCS.Helpers.Title' =
+		(
+		    // first line (what and unit): "Net profit in mUSD"
+		    line1: STRING VAL,
+		    // second line (how/context): "variance from location average"
+		    line2: STRING VAL,
+		    // third line (time range and scenario): "2016..2022 AC, 2023..2024 PL"
+		    line3: STRING VAL
+		) =>
+		//=================================================================================================
+		// Project: PowerofBI.IBCS: IBCS-guided data visualizations in your Power BI reports
+		// Project Description: https://www.powerofbi.org/ibcs
+		// DAX Lib package: https://daxlib.org/package/PowerofBI.IBCS/
+		// PowerofBI.IBCS support: https://github.com/avatorl/dax-udf-svg-ibcs/issues
+		// Author: Andrzej Leszkiewicz
+		// LinkedIn: https://www.linkedin.com/in/avatorl/
+		// The visualization design adheres to IBCS recommendations: https://www.ibcs.com/ibcs-standards-1-2/
+		//      but is not produced, certified, authorized, or endorsed by IBCS®.
+		//      The author is IBCS®-certified analyst, but not affiliated with IBCS®.
+		//=================================================================================================
+		// License: MIT License (free and permissive)
+		// https://en.wikipedia.org/wiki/MIT_License
+		//=================================================================================================
+		// This function generates:
+		// - a text (not an SVG image) of up to three lines for an IBCS-guided chart title
+		//=================================================================================================
+		// Line break character
+		VAR _Newline = UNICHAR ( 10 )
+
+		// The first line always; the second and third line only when they are not empty
+		VAR _Result =
+		    line1 & IF ( LEN ( line2 ) > 0, _Newline & line2 )
+		        & IF ( LEN ( line3 ) > 0, _Newline & line3 )
+		RETURN
+		    _Result
+
+	annotation DAXLIB_PackageId = PowerofBI.IBCS
+
+	annotation DAXLIB_PackageVersion = 0.12.0
+

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/daxlib/daxlib/refs/heads/main/schemas/manifest/1.0.0/manifest.1.0.0.schema.json",
+  "id": "PowerofBI.IBCS",
+  "version": "0.12.0",
+  "authors": "Andrzej Leszkiewicz",
+  "description": "DAX user-defined functions for creating International Business Communication Standards (IBCS)-guided SVG visualizations embedded into core Power BI visuals.",
+  "tags": "IBCS,SVG,VISUALIZATION",
+  "releaseNotes": "ColumnChart.WithWaterfall: annual columns (month numbers 0 and 13), optional scaling band (scalingBandValue) and highlight color (highlightColor); two hidden helper functions added. BREAKING: BarChart.AbsoluteVariance: scaleValueExpr moved from the 5th position to the end and became optional; delete or move the 5th argument of existing calls. BREAKING: Waterfall.Vertical: unused 8th parameter level1Column removed; delete the 8th argument of existing calls. BarChart.AbsoluteValues with syncWithAbsVariance = TRUE() needs half the image width of the paired BarChart.AbsoluteVariance (e.g. 175 and 350). ColumnChart.AbsoluteVarianceWide supports negative values. Waterfall.Vertical bars use 37.5% of the image width. Bar chart tooltips name the base (PY or BU). BarChart.RelativeVariance sorts by relative variance. Parameters renamed (positional, existing calls keep working). Faster. See the README section 'Upgrading from version 0.11.0'.",
+  "projectUrl": "https://powerofbi.org/ibcs",
+  "repositoryUrl": "https://github.com/avatorl/dax-udf-svg-ibcs",
+  "icon": "/icon.png",
+  "readme": "/README.md"
+}
